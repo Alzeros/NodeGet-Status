@@ -17,10 +17,19 @@ import type { NodeStatusCategory } from '../utils/stableStatus'
  * 数据分析视图：纯前端聚合，数据源与其它视图同源（App 传入的 nodes）。
  * 视觉上走"排行榜 + 内嵌进度条"的密集列表，而不是稀疏的大画布柱状图——
  * 探针页一屏几十台机器，榜单比图表的信息密度高得多。
- * 榜单取 Top 10；分析页是"看大盘"的入口，逐台排查留给卡片视图的排序。
+ * 榜单默认展示前 TOP_N 行、可滚动看全量：机器有几十台，硬截断会让第 11 名之后
+ * 完全无法访问，而分析页恰恰是"找异常机器"的地方。
  */
 
 const TOP_N = 10
+
+/*
+ * 榜单视口高度：行高 20px（排名徽章）+ 行距 8px，10 整行 = 272px，
+ * 再露出第 11 行的上半截（约 292px）——固定高度容器最大的坑是"看不出能滚"，
+ * 截半行比任何提示文案都直白。带列头的两个榜（成本/倒计时）把列头一起放进
+ * 滚动区用 sticky 固定：列头和行同容器同宽，滚动条出现时天然对齐。
+ */
+const RANK_VIEW_H = 292
 
 interface Props {
   nodes: Node[]
@@ -396,7 +405,9 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
     })
     // 非在线节点沉底：榜单应反映"当前谁在吃资源"
     items.sort((a, b) => b.value - a.value || (a.online === b.online ? 0 : a.online ? -1 : 1))
-    return items.slice(0, TOP_N)
+    // 不截断：几十台机器只给看前 10 会让第 11 名之后彻底无法访问，
+    // 展示高度由 rank-scroll 容器限住（默认约 10 行），其余滚动看
+    return items
   }, [visible, metric, showSource])
 
   // 带宽榜的进度条按最大值归一；CPU/内存/磁盘天然是 0~100
@@ -437,7 +448,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
       rows.push({ name: nodeLabel(n, showSource), region: regionOf(n), value })
     }
     rows.sort((a, b) => b.value - a.value)
-    return rows.slice(0, TOP_N)
+    return rows
   }, [visible, showSource, trafficMode, todayId])
   const trafficMax = Math.max(...trafficData.map(d => d.value), 1)
 
@@ -467,13 +478,8 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
     }
     return { within3, within7 }
   }, [resetRows])
-  // 行数下限 TOP_N，上限不设：7 天内有几台就列几台。
-  // 副标题承诺了"7天内 N 台"，列表少于这个数就是自己打自己脸；多出来的行也就
-  // 6~7 天那么远，不会把真正紧急的那几台挤出视野。高度交给同行卡片对齐吸收。
-  const resetVisible = useMemo(
-    () => resetRows.slice(0, Math.max(TOP_N, resetStats.within7)),
-    [resetRows, resetStats.within7],
-  )
+  // 上限同样放开：几十台设了额度的机器只列前 10 会把"下周该换谁"的那台藏起来。
+  // 展示高度由 rank-scroll 容器限住，紧急的仍在前排，其余滚动可查。
 
   // 价格榜：scaleDays 决定展示折算（本周期=整期价格，日均/周均按日成本折算）
   // 汇率：确定主币种（本周期花费占比最高的币种），拉取 USD 基准汇率做交叉折算
@@ -611,7 +617,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
 
       <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
         {/* 资源占用榜：CPU/内存/磁盘/带宽 四个维度切换 */}
-        <Card title="资源占用排行" subtitle={`Top ${TOP_N} · 实时`} className="xl:col-span-3">
+        <Card title="资源占用排行" subtitle={`默认前 ${TOP_N} · 可滚动 · 实时`} className="xl:col-span-3">
           <div className="flex flex-wrap gap-1.5 mb-3">
             {METRICS.map(m => (
               <button
@@ -629,7 +635,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
               </button>
             ))}
           </div>
-          <div className="flex flex-col gap-2">
+          <div className="rank-scroll flex flex-col gap-2" style={{ maxHeight: RANK_VIEW_H }}>
             {metricData.map((d, i) => {
               const isPct = metric !== 'bandwidth'
               return (
@@ -656,27 +662,28 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
         {/* 成本榜：钱花在哪（月均，跨周期可比）+ 花得值不值（剩余量）。
             不画花费进度条：金额已降序排列，条长只是把右边的数字重复一遍，
             且 Top 10 金额接近时条长全挤在 85%~100%，零信息量。 */}
-        <Card title="成本排行" subtitle="月均花费 · 按金额降序" className="xl:col-span-2">
+        <Card title="成本排行" subtitle={`默认前 ${TOP_N} · 可滚动 · 月均花费降序`} className="xl:col-span-2">
           {priceData.length === 0 ? (
             <div className="flex-1 flex items-center justify-center text-sm text-muted-foreground py-12">
               {fx ? '未配置价格的节点' : '正在获取汇率…'}
             </div>
           ) : (
             <>
-              {/* 表头：grid 列定义与数据行一致（1.25rem/1fr/3.5rem/5rem），天然对齐 */}
-              <div
-                className="grid items-center gap-2 text-[10px] text-muted-foreground/70 mb-1.5"
-                style={{ gridTemplateColumns: '1.25rem minmax(0, 1fr) 3.5rem 5rem' }}
-              >
-                <span />
-                <span>节点</span>
-                <span className="text-right" title="本周期剩余流量 ÷ 额度">
-                  剩余
-                </span>
-                <span className="text-right">月均（占比）</span>
-              </div>
-              <div className="flex flex-col gap-2 flex-1">
-                {priceData.slice(0, TOP_N).map((d, i) => {
+              {/* 列头与行同容器：滚动条出现时列宽收缩，分开放会错列。
+                  sticky 让列头在滚动时留在顶上，背景色盖住滚过去的行 */}
+              <div className="rank-scroll flex flex-col gap-2 flex-1" style={{ maxHeight: RANK_VIEW_H }}>
+                <div
+                  className="rank-head grid items-center gap-2 text-[10px] text-muted-foreground/70"
+                  style={{ gridTemplateColumns: '1.25rem minmax(0, 1fr) 3.5rem 5rem' }}
+                >
+                  <span />
+                  <span>节点</span>
+                  <span className="text-right" title="本周期剩余流量 ÷ 额度">
+                    剩余
+                  </span>
+                  <span className="text-right">月均（占比）</span>
+                </div>
+                {priceData.map((d, i) => {
                   // 占比恒显示：省略规则（<1% 隐藏）曾导致同列忽有忽无
                   const share = monthlyCost.total > 0 ? (d.monthlyCost / monthlyCost.total) * 100 : 0
                   const r = d.remaining
@@ -742,7 +749,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
 
       <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
         {/* 流量榜：自然日/自然月/计费周期/周期日均 四个口径切换 */}
-        <Card title="流量排行" subtitle={`Top ${TOP_N} · ${trafficMeta.subtitle}`} className="xl:col-span-3">
+        <Card title="流量排行" subtitle={`默认前 ${TOP_N} · 可滚动 · ${trafficMeta.subtitle}`} className="xl:col-span-3">
           <div className="flex flex-wrap gap-1.5 mb-3">
             {TRAFFIC_MODES.map(m => (
               <button
@@ -769,7 +776,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
                   : '暂无流量数据'}
             </div>
           ) : (
-            <div className="flex flex-col gap-2">
+            <div className="rank-scroll flex flex-col gap-2" style={{ maxHeight: RANK_VIEW_H }}>
               {trafficData.map((d, i) => (
                 <RankRow
                   key={d.name}
@@ -812,20 +819,21 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
             </div>
           ) : (
             <>
-              {/* 表头：两个数值列（倒计时/剩余）不标名字，就会被当成同一件事 */}
-              <div
-                className="grid items-center gap-2 text-[10px] text-muted-foreground/70 mb-1.5"
-                style={{ gridTemplateColumns: '1.25rem minmax(0, 1fr) 4.5rem 4.5rem' }}
-              >
-                <span />
-                <span>节点</span>
-                <span className="text-right">倒计时</span>
-                <span className="text-right" title="额度 − 本周期已用">
-                  剩余
-                </span>
-              </div>
-              <div className="flex flex-col gap-2 flex-1">
-                {resetVisible.map((d, i) => (
+              {/* 列头与行同容器（滚动条占宽时列头不跑偏）；sticky 保持列头在顶。
+                  两个数值列（倒计时/剩余）不标名字，就会被当成同一件事 */}
+              <div className="rank-scroll flex flex-col gap-2 flex-1" style={{ maxHeight: RANK_VIEW_H }}>
+                <div
+                  className="rank-head grid items-center gap-2 text-[10px] text-muted-foreground/70"
+                  style={{ gridTemplateColumns: '1.25rem minmax(0, 1fr) 4.5rem 4.5rem' }}
+                >
+                  <span />
+                  <span>节点</span>
+                  <span className="text-right">倒计时</span>
+                  <span className="text-right" title="额度 − 本周期已用">
+                    剩余
+                  </span>
+                </div>
+                {resetRows.map((d, i) => (
                   <div
                     key={d.name}
                     className={cn('grid items-center gap-2', !d.online && 'opacity-45')}
@@ -854,7 +862,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
             </>
           )}
           <div className="text-[10px] text-muted-foreground/70 mt-3">
-            按距下次重置升序，7 天内的机器全部列出（最少 10 行）· 红 = 24 小时内、琥珀 = 3 天内 · 剩余 = 额度 −
+            按距下次重置升序，全部有额度的机器可滚动查看 · 红 = 24 小时内、琥珀 = 3 天内 · 剩余 = 额度 −
             本周期已用
           </div>
         </Card>
