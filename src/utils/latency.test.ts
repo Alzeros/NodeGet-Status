@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, test, expect, vi } from 'vitest'
-import { buildLatencyTracks } from './latency'
+import {
+  ISP_COLORS,
+  buildLatencyChart,
+  buildLatencyTracks,
+  computeLatencyStats,
+  formatIspLatencyTitle,
+  formatIspLatencyTriplet,
+  formatLatencySourceLabel,
+  latencyColor,
+} from './latency'
 import type { TaskQueryResult } from '../types'
 
 const HOUR = 3_600_000
@@ -104,5 +113,149 @@ describe('buildLatencyTracks 地区判色', () => {
     const block = buildLatencyTracks(rows, 'MO', 24, HOUR).cm?.blocks.at(-1)
 
     expect(block).toMatchObject({ status, lossCount, total: 100 })
+  })
+})
+
+describe('运营商配色绑定与 IPv4/IPv6 线型元数据', () => {
+  test('电信固定蓝、移动固定绿、联通固定红，跨 ping/tcping/tcpingv6 一致', () => {
+    expect(latencyColor('ping-重庆电信')).toBe(ISP_COLORS.ct)
+    expect(latencyColor('tcping-重庆电信')).toBe(ISP_COLORS.ct)
+    expect(latencyColor('tcpingv6-重庆电信')).toBe(ISP_COLORS.ct)
+    expect(ISP_COLORS.ct).toBe('#3b82f6')
+
+    expect(latencyColor('ping-重庆移动')).toBe(ISP_COLORS.cm)
+    expect(latencyColor('tcping-重庆移动')).toBe(ISP_COLORS.cm)
+    expect(latencyColor('tcpingv6-重庆移动')).toBe(ISP_COLORS.cm)
+    expect(ISP_COLORS.cm).toBe('#10b981')
+
+    expect(latencyColor('ping-重庆联通')).toBe(ISP_COLORS.cu)
+    expect(latencyColor('tcping-重庆联通')).toBe(ISP_COLORS.cu)
+    expect(latencyColor('tcpingv6-重庆联通')).toBe(ISP_COLORS.cu)
+    expect(ISP_COLORS.cu).toBe('#ef4444')
+
+    // 非三网任务不与蓝/绿/红撞色
+    expect(Object.values(ISP_COLORS)).not.toContain(latencyColor('ping-cloudflare'))
+  })
+
+  test('buildLatencyChart 与 computeLatencyStats 同时绑定运营商颜色和 IPv4/IPv6 版本', () => {
+    const rows: TaskQueryResult[] = [
+      {
+        task_id: 1,
+        timestamp: T0 - 60_000,
+        uuid: 'u1',
+        success: true,
+        cron_source: 'tcping-重庆电信',
+        task_event_type: { tcp_ping: 'cq-ct-v4.ip.zstaticcdn.com:443' },
+        task_event_result: { tcp_ping: 85 },
+      },
+      {
+        task_id: 2,
+        timestamp: T0 - 60_000,
+        uuid: 'u1',
+        success: true,
+        cron_source: 'tcpingv6-重庆电信',
+        task_event_type: { tcp_ping: 'cq-ct-v6.ip.zstaticcdn.com:443' },
+        task_event_result: { tcp_ping: 93 },
+      },
+      {
+        task_id: 3,
+        timestamp: T0 - 60_000,
+        uuid: 'u1',
+        success: true,
+        cron_source: 'tcping-重庆移动',
+        task_event_type: { tcp_ping: 'cq-cm-v4.ip.zstaticcdn.com:443' },
+        task_event_result: { tcp_ping: 86 },
+      },
+      {
+        task_id: 4,
+        timestamp: T0 - 60_000,
+        uuid: 'u1',
+        success: true,
+        cron_source: 'tcping-重庆联通-自定义',
+        task_event_type: { tcp_ping: '[2409:8c44::1]:443' },
+        task_event_result: { tcp_ping: 64 },
+      },
+    ]
+
+    const chart = buildLatencyChart(rows, 'tcp_ping')
+    expect(chart.series).toEqual([
+      { name: 'tcping-重庆移动', label: '重庆移动', color: '#10b981', ipVersion: 'v4' },
+      { name: 'tcping-重庆电信', label: '重庆电信', color: '#3b82f6', ipVersion: 'v4' },
+      { name: 'tcping-重庆联通-自定义', label: '重庆联通-自定义v6', color: '#ef4444', ipVersion: 'v6' },
+      { name: 'tcpingv6-重庆电信', label: '重庆电信v6', color: '#3b82f6', ipVersion: 'v6' },
+    ])
+
+    // 即使 v6 延迟最低（64ms），也严格按固定顺序：IPv4(移动→联通→电信) 再 IPv6(移动→联通→电信)，不按延迟跳动
+    const stats = computeLatencyStats(rows, 'tcp_ping')
+    expect(stats.map(s => s.label)).toEqual([
+      '重庆移动',
+      '重庆电信',
+      '重庆联通-自定义v6',
+      '重庆电信v6',
+    ])
+    const byName = Object.fromEntries(stats.map(s => [s.name, s]))
+    expect(byName['tcping-重庆电信']).toMatchObject({ label: '重庆电信', color: '#3b82f6', ipVersion: 'v4' })
+    expect(byName['tcpingv6-重庆电信']).toMatchObject({ label: '重庆电信v6', color: '#3b82f6', ipVersion: 'v6' })
+    expect(byName['tcping-重庆移动']).toMatchObject({ label: '重庆移动', color: '#10b981', ipVersion: 'v4' })
+    expect(byName['tcping-重庆联通-自定义']).toMatchObject({ label: '重庆联通-自定义v6', color: '#ef4444', ipVersion: 'v6' })
+  })
+
+  test('formatLatencySourceLabel 清理 ping/tcping 前缀并统一在末尾标注 v6', () => {
+    expect(formatLatencySourceLabel('ping-重庆移动', 'v4')).toBe('重庆移动')
+    expect(formatLatencySourceLabel('tcping-重庆联通', 'v4')).toBe('重庆联通')
+    expect(formatLatencySourceLabel('tcping-v4-重庆电信', 'v4')).toBe('重庆电信')
+    expect(formatLatencySourceLabel('tcpingv6-重庆移动', 'v6')).toBe('重庆移动v6')
+    expect(formatLatencySourceLabel('tcping-v6-重庆电信', 'v6')).toBe('重庆电信v6')
+    expect(formatLatencySourceLabel('tcping-ipv6-重庆联通', 'v6')).toBe('重庆联通v6')
+    expect(formatLatencySourceLabel('重庆电信v6', 'v6')).toBe('重庆电信v6')
+    expect(formatLatencySourceLabel('tcping-重庆联通-ipv6', 'v6')).toBe('重庆联通v6')
+    expect(formatLatencySourceLabel('tcping', 'v4')).toBe('tcping')
+  })
+
+  test('formatIspLatencyTriplet 按 CM/CU/CT 顺序输出三网均值，缺失网段用 — 占位', () => {
+    const mkTrack = (isp: 'cm' | 'cu' | 'ct', avg: number | null) => ({
+      isp,
+      label: isp,
+      shortLabel: isp.toUpperCase(),
+      blocks: [
+        {
+          t: T0,
+          status: avg == null ? ('red' as const) : ('green' as const),
+          className: '',
+          avg,
+          lossCount: avg == null ? 10 : 0,
+          total: 10,
+        },
+      ],
+    })
+
+    expect(
+      formatIspLatencyTriplet({
+        cm: mkTrack('cm', 198.2),
+        cu: mkTrack('cu', 154.6),
+        ct: mkTrack('ct', 182.9),
+      }),
+    ).toBe('198/155/183ms')
+
+    expect(
+      formatIspLatencyTriplet({
+        cm: mkTrack('cm', 50),
+        cu: mkTrack('cu', 52),
+      }),
+    ).toBe('50/52/—ms')
+
+    expect(
+      formatIspLatencyTitle({
+        cm: mkTrack('cm', 50),
+        cu: mkTrack('cu', 52),
+      }),
+    ).toBe('24h 均值 (CM/CU/CT)：移动 50ms · 联通 52ms · 电信 —')
+
+    expect(
+      formatIspLatencyTriplet({
+        cm: mkTrack('cm', null),
+        cu: mkTrack('cu', null),
+      }),
+    ).toBeNull()
   })
 })

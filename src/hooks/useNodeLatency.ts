@@ -1,11 +1,17 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { taskQuery } from '../api/methods'
 import type { BackendPool } from '../api/pool'
 import type { TaskQueryResult } from '../types'
-import { mergeLatencyRows, nextFetchWindow } from '../utils/latencyBuffer'
+import { normalizeTs } from '../utils/latency'
 import type { LatencyBuffer } from '../utils/latencyBuffer'
+import { fetchLazyNodeLatency } from '../utils/latencyLoader'
 
 export type LatencyTimeRange = '1h' | '6h' | '24h'
+
+export interface UseNodeLatencyOptions {
+  pingEnabled?: boolean
+  tcpEnabled?: boolean
+}
 
 const TIME_RANGES = {
   '1h': { windowMs: 60 * 60 * 1000, refreshMs: 10_000 },
@@ -16,26 +22,26 @@ const TIME_RANGES = {
 const QUERY_TIMEOUT_MS = 20_000
 // 单次查询后端返回上限（实测打满 1000 即被截断）
 const PAGE_MAX_ROWS = 1000
-// 一轮查询最多翻多少页，防止后端口异常时烧资源
+// 一轮查询最多翻多少页，防止后端异常时烧资源
 const MAX_PAGES = 20
 
 function clean(rows: TaskQueryResult[] | undefined): TaskQueryResult[] {
   return (rows ?? [])
     .filter(r => r.cron_source && r.cron_source !== '未知')
-    .sort((a, b) => a.timestamp - b.timestamp)
+    .sort((a, b) => normalizeTs(a.timestamp) - normalizeTs(b.timestamp))
 }
 
 // 按窗口 [from, to] 拉数据；如果某次返回打满 PAGE_MAX_ROWS，
 // 说明被后端上限截断，翻页继续直到窗口覆盖完整或翻页上限。
-// 查询失败直接抛出：结果要并入增量缓存，把失败当成"这段没数据"会在缓存里留下永久空洞
+// 用 maxTs + task_id 去重，避免同毫秒多条记录在页边界被漏掉。
 async function queryFull(
-  entry: any,
+  entry: BackendPool['entries'][number],
   uuid: string,
   window: [number, number],
   type: 'ping' | 'tcp_ping',
   isCancelled: () => boolean,
 ): Promise<TaskQueryResult[]> {
-  const all: TaskQueryResult[] = []
+  const byId = new Map<number, TaskQueryResult>()
   let cursorFrom = window[0]
   for (let page = 0; page < MAX_PAGES; page++) {
     if (isCancelled()) break
@@ -46,13 +52,23 @@ async function queryFull(
     )
     if (isCancelled()) break
     if (rows.length === 0) break
-    all.push(...rows)
-    if (rows.length < PAGE_MAX_ROWS) break // 没打满 = 拿完了
-    const maxTs = Math.max(...rows.map(r => r.timestamp))
-    if (maxTs <= cursorFrom) break // 没推进 = 防止死循环
-    cursorFrom = maxTs + 1 // 下一次从这个 timestamp 之后开始
+
+    let added = 0
+    let maxTs = cursorFrom
+    for (const r of rows) {
+      const ts = normalizeTs(r.timestamp)
+      if (ts > maxTs) maxTs = ts
+      if (!byId.has(r.task_id)) {
+        byId.set(r.task_id, r)
+        added++
+      }
+    }
+
+    if (rows.length < PAGE_MAX_ROWS) break
+    if (added === 0 || maxTs <= cursorFrom) break
+    cursorFrom = maxTs
   }
-  return all
+  return [...byId.values()]
 }
 
 export function useNodeLatency(
@@ -60,17 +76,38 @@ export function useNodeLatency(
   source: string | null,
   uuid: string | null,
   timeRange: LatencyTimeRange = '1h',
+  options: UseNodeLatencyOptions = {},
 ) {
+  const { pingEnabled = true, tcpEnabled = true } = options
   const [pingData, setPingData] = useState<TaskQueryResult[]>([])
   const [tcpData, setTcpData] = useState<TaskQueryResult[]>([])
-  const [loading, setLoading] = useState(true)
+  const [pingLoading, setPingLoading] = useState(false)
+  const [tcpLoading, setTcpLoading] = useState(false)
   const [initialized, setInitialized] = useState(false)
 
-  useEffect(() => {
-    setPingData([])
-    setTcpData([])
+  // 同节点同时间窗折叠再展开时复用增量缓存，避免整窗重拉
+  const scopeKey = `${source ?? ''}|${uuid ?? ''}|${timeRange}`
+  const scopeRef = useRef(scopeKey)
+  const pingBufRef = useRef<LatencyBuffer | undefined>(undefined)
+  const tcpBufRef = useRef<LatencyBuffer | undefined>(undefined)
 
-    if (!pool || !source || !uuid) return
+  useEffect(() => {
+    if (scopeRef.current !== scopeKey) {
+      scopeRef.current = scopeKey
+      pingBufRef.current = undefined
+      tcpBufRef.current = undefined
+      setPingData([])
+      setTcpData([])
+      setInitialized(false)
+    }
+  }, [scopeKey])
+
+  useEffect(() => {
+    if (!pool || !source || !uuid || (!pingEnabled && !tcpEnabled)) {
+      setPingLoading(false)
+      setTcpLoading(false)
+      return
+    }
     const entry = pool.entries.find(e => e.name === source)
     if (!entry) return
 
@@ -78,35 +115,38 @@ export function useNodeLatency(
     const isCancelled = () => cancelled
 
     const { windowMs, refreshMs } = TIME_RANGES[timeRange]
-    // 首轮拉满窗口，之后只补增量（见 latencyBuffer）；换节点或时间范围时 effect 重跑，缓存随之清空
-    let pingBuf: LatencyBuffer | undefined
-    let tcpBuf: LatencyBuffer | undefined
     let busy = false
 
     const fetchOnce = async () => {
-      // 后台标签页不刷，切回前台由 onVisible 补一轮；上一轮没跑完也不叠加
       if (document.hidden || busy) return
       busy = true
       const now = Date.now()
-      setLoading(true)
+      if (pingEnabled) setPingLoading(true)
+      if (tcpEnabled) setTcpLoading(true)
 
-      const [pingResult, tcpResult] = await Promise.allSettled([
-        queryFull(entry, uuid, nextFetchWindow(pingBuf, now, windowMs), 'ping', isCancelled),
-        queryFull(entry, uuid, nextFetchWindow(tcpBuf, now, windowMs), 'tcp_ping', isCancelled),
-      ])
+      const res = await fetchLazyNodeLatency({
+        uuid,
+        now,
+        windowMs,
+        pingEnabled,
+        tcpEnabled,
+        pingBuf: pingBufRef.current,
+        tcpBuf: tcpBufRef.current,
+        query: (win, type) => queryFull(entry, uuid, win, type, isCancelled),
+      })
       busy = false
 
       if (cancelled) return
-      // 失败的一路保持旧缓存和旧数据，下一轮从旧截止时间补拉
-      if (pingResult.status === 'fulfilled') {
-        pingBuf = mergeLatencyRows(pingBuf, pingResult.value, now, windowMs)
-        setPingData(clean(pingBuf.rows))
+      if (res.pingFetched && res.pingBuf) {
+        pingBufRef.current = res.pingBuf
+        setPingData(clean(res.pingBuf.rows))
       }
-      if (tcpResult.status === 'fulfilled') {
-        tcpBuf = mergeLatencyRows(tcpBuf, tcpResult.value, now, windowMs)
-        setTcpData(clean(tcpBuf.rows))
+      if (res.tcpFetched && res.tcpBuf) {
+        tcpBufRef.current = res.tcpBuf
+        setTcpData(clean(res.tcpBuf.rows))
       }
-      setLoading(false)
+      setPingLoading(false)
+      setTcpLoading(false)
       setInitialized(true)
     }
 
@@ -122,7 +162,14 @@ export function useNodeLatency(
       clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [pool, source, uuid, timeRange])
+  }, [pool, source, uuid, timeRange, pingEnabled, tcpEnabled])
 
-  return { pingData, tcpData, loading, initialized }
+  return {
+    pingData,
+    tcpData,
+    loading: pingLoading || tcpLoading,
+    pingLoading,
+    tcpLoading,
+    initialized,
+  }
 }

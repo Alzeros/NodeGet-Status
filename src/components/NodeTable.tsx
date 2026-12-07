@@ -5,10 +5,16 @@ import { Flag } from './Flag'
 import { StatusDot } from './StatusDot'
 import { DistroLogo } from './DistroLogo'
 import { NodeDrawer } from './NodeDrawer'
+import { NetworkDiagBadges } from './NetworkDiagBadges'
 import { bytes, pct } from '../utils/format'
 import { cpuLabel, deriveUsage, displayName } from '../utils/derive'
-import { avgLatency } from '../utils/latency'
-import type { LatencyTracks } from '../utils/latency'
+import { avgLatency, formatIspLatencyTriplet } from '../utils/latency'
+import {
+  LATENCY_DIM_META,
+  getAvailableLatencyDims,
+  pickNodeDefaultDim,
+  type NodeLatencyBundle,
+} from '../utils/latencySummary'
 import { hasCost, remainingDays } from '../utils/cost'
 import { daysUntilNextReset, nextCycleStartId } from '../utils/trafficCycle'
 import { cn, loadColor } from '../utils/cn'
@@ -19,7 +25,7 @@ import type { Node, Sort, SortDir } from '../types'
 
 export interface NodeTableProps {
   nodes: Node[]
-  latencyTracks: Map<string, LatencyTracks>
+  latencyBundles: Map<string, NodeLatencyBundle>
   statuses: Map<string, NodeStatusCategory>
   counters: Map<string, AbnormalCounters>
   sort: Sort
@@ -83,7 +89,7 @@ function Usage({ value, title }: { value?: number; title?: string }) {
 
 interface RowProps {
   node: Node
-  latencyTracks?: LatencyTracks
+  latencyBundle?: NodeLatencyBundle
   status?: NodeStatusCategory
   counters?: AbnormalCounters
   selected: boolean
@@ -95,7 +101,13 @@ interface RowProps {
 }
 
 function rowEqual(p: RowProps, n: RowProps) {
-  if (p.status !== n.status || p.latencyTracks !== n.latencyTracks || p.counters !== n.counters) return false
+  if (
+    p.status !== n.status
+    || p.latencyBundle !== n.latencyBundle
+    || p.counters !== n.counters
+  ) {
+    return false
+  }
   if (p.selected !== n.selected || p.showSource !== n.showSource || p.onSelect !== n.onSelect) return false
   if (p.showActionCol !== n.showActionCol || p.editable !== n.editable || p.onEdit !== n.onEdit) return false
   const a = p.node, b = n.node
@@ -106,9 +118,32 @@ function rowEqual(p: RowProps, n: RowProps) {
     && a.meta === b.meta
 }
 
-const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters, selected, showSource, onSelect, showActionCol, editable, onEdit }) {
+const Row = memo<RowProps>(function Row({
+  node,
+  latencyBundle,
+  status,
+  counters,
+  selected,
+  showSource,
+  onSelect,
+  showActionCol,
+  editable,
+  onEdit,
+}) {
   const u = deriveUsage(node)
-  const latency = avgLatency(latencyTracks)
+  const defaultDim = pickNodeDefaultDim(latencyBundle)
+  const latency = avgLatency(latencyBundle?.dims[defaultDim])
+  const availableDims = getAvailableLatencyDims(latencyBundle)
+  const latencyTitle =
+    availableDims.length > 0
+      ? availableDims
+          .map(dim => {
+            const triplet = formatIspLatencyTriplet(latencyBundle?.dims[dim])
+            return `${LATENCY_DIM_META[dim].shortLabel} (CM/CU/CT): ${triplet ?? '无回包'}`
+          })
+          .join(' · ')
+      : undefined
+  const diagnosis = latencyBundle?.diagnosis
   const reasons = status === 'warning' || status === 'risk' ? getStatusReasons(node, counters) : []
   const region = node.meta?.region?.trim().toUpperCase()
 
@@ -171,6 +206,7 @@ const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters,
               {reasons.map(r => r.display).join(' · ')}
             </span>
           )}
+          <NetworkDiagBadges diagnosis={diagnosis} compact />
           {showSource && node.source && (
             <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{node.source}</span>
           )}
@@ -206,7 +242,7 @@ const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters,
           </div>
         </div>
       </td>
-      <td className={cn(TD, COLUMNS[6].className, 'font-mono text-xs tabular-nums')}>
+      <td className={cn(TD, COLUMNS[6].className, 'font-mono text-xs tabular-nums')} title={latencyTitle}>
         {!node.online ? (
           <span className="text-rose-500">离线</span>
         ) : latency != null ? (
@@ -259,7 +295,7 @@ const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters,
  */
 export function NodeTable({
   nodes,
-  latencyTracks,
+  latencyBundles,
   statuses,
   counters,
   sort,
@@ -286,7 +322,7 @@ export function NodeTable({
     <Row
       key={n.uuid}
       node={n}
-      latencyTracks={latencyTracks.get(n.uuid)}
+      latencyBundle={latencyBundles.get(n.uuid)}
       status={statuses.get(n.uuid)}
       counters={counters.get(n.uuid)}
       selected={n.uuid === inspect}
@@ -354,7 +390,7 @@ export function NodeTable({
         <NodeDrawer
           key={inspected.uuid}
           node={inspected}
-          latencyTracks={latencyTracks.get(inspected.uuid)}
+          latencyBundle={latencyBundles.get(inspected.uuid)}
           status={statuses.get(inspected.uuid)}
           counters={counters.get(inspected.uuid)}
           showSource={showSource}

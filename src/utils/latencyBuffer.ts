@@ -32,9 +32,10 @@ export function nextFetchWindow(
   return [buf ? Math.max(from, buf.fetchedTo - overlapMs) : from, now]
 }
 
-// 缓存常驻内存，只留分桶和统计用得到的字段；task_event_type 这类每行一个小对象的字段很占地方
-function slim(r: TaskQueryResult, uuid: string): TaskQueryResult {
-  return {
+// 缓存常驻内存，只留分桶和统计用得到的字段；task_event_type 这类每行一个小对象的字段很占地方，
+// 仅单机详情页 tcp_ping 明细需要保留它以按目标 IPv4/IPv6 过滤。
+function slim(r: TaskQueryResult, uuid: string, preserveEventType = false): TaskQueryResult {
+  const base: TaskQueryResult = {
     task_id: r.task_id,
     timestamp: r.timestamp,
     uuid,
@@ -42,6 +43,10 @@ function slim(r: TaskQueryResult, uuid: string): TaskQueryResult {
     cron_source: r.cron_source,
     task_event_result: r.task_event_result,
   }
+  if (preserveEventType && r.task_event_type !== undefined) {
+    base.task_event_type = r.task_event_type
+  }
+  return base
 }
 
 /** 把新拉到的行并入缓存：按 task_id 去重（新行覆盖旧行）、裁掉窗口外的旧行、保持时间升序 */
@@ -50,6 +55,7 @@ export function mergeLatencyRows(
   fresh: TaskQueryResult[],
   now: number,
   windowMs: number,
+  preserveEventType = false,
 ): LatencyBuffer {
   const from = now - windowMs
   const byId = new Map<number, TaskQueryResult>()
@@ -61,7 +67,7 @@ export function mergeLatencyRows(
     byId.set(r.task_id, r)
     share(r.uuid) // 旧行入缓存时已指向共享的那份，登记下来给新行复用
   }
-  for (const r of fresh) byId.set(r.task_id, slim(r, share(r.uuid)))
+  for (const r of fresh) byId.set(r.task_id, slim(r, share(r.uuid), preserveEventType))
   const rows = [...byId.values()]
     .filter(r => normalizeTs(r.timestamp) >= from)
     .sort((a, b) => normalizeTs(a.timestamp) - normalizeTs(b.timestamp))

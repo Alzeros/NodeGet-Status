@@ -9,17 +9,27 @@ import { bytes, pct, relativeAge, uptime } from '../utils/format'
 import { cpuLabel, deriveUsage, displayName, osLabel, virtLabel } from '../utils/derive'
 import { daysUntilNextReset, nextCycleStartId } from '../utils/trafficCycle'
 import { cn, loadColor } from '../utils/cn'
-import type { LatencyTracks, IspKey } from '../utils/latency'
+import type { IspKey } from '../utils/latency'
+import {
+  LATENCY_DIM_META,
+  getAvailableLatencyDims,
+  hasTracksData,
+  pickNodeDefaultDim,
+  type LatencyDim,
+  type NodeLatencyBundle,
+} from '../utils/latencySummary'
 import { UptimeBar } from './UptimeBar'
+import { LatencyDimToggle } from './LatencyDimToggle'
+import { NetworkDiagBadges } from './NetworkDiagBadges'
 import type { Node } from '../types'
 import type { ReactNode } from 'react'
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import type { NodeStatusCategory, AbnormalCounters } from '../utils/stableStatus'
 import { getStatusReasons } from '../utils/stableStatus'
 
 export interface NodeCardProps {
   node: Node
-  latencyTracks?: LatencyTracks
+  latencyBundle?: NodeLatencyBundle
   status?: NodeStatusCategory
   counters?: AbnormalCounters
   onEdit?: (node: Node) => void
@@ -27,7 +37,7 @@ export interface NodeCardProps {
 
 function nodeCardEqual(prev: NodeCardProps, next: NodeCardProps) {
   if (prev.status !== next.status) return false
-  if (prev.latencyTracks !== next.latencyTracks) return false
+  if (prev.latencyBundle !== next.latencyBundle) return false
   if (prev.counters !== next.counters) return false
   if (prev.onEdit !== next.onEdit) return false
   const pn = prev.node, nn = next.node
@@ -38,7 +48,21 @@ function nodeCardEqual(prev: NodeCardProps, next: NodeCardProps) {
     && pn.meta === nn.meta
 }
 
-export const NodeCard = memo<NodeCardProps>(function NodeCard({ node, latencyTracks, status, counters, onEdit }: NodeCardProps) {
+export const NodeCard = memo<NodeCardProps>(function NodeCard({
+  node,
+  latencyBundle,
+  status,
+  counters,
+  onEdit,
+}: NodeCardProps) {
+  const [pickedDim, setPickedDim] = useState<LatencyDim | null>(null)
+  const availableDims = getAvailableLatencyDims(latencyBundle)
+  const defaultDim = pickNodeDefaultDim(latencyBundle)
+  const activeDim: LatencyDim =
+    pickedDim && hasTracksData(latencyBundle?.dims[pickedDim]) ? pickedDim : defaultDim
+  const latencyTracks = latencyBundle?.dims[activeDim]
+  const diagnosis = latencyBundle?.diagnosis
+  const canSwitchDim = availableDims.length > 1
   // --- 动态变量占位符 ---
   const hostname = displayName(node)
   const osInfo = osLabel(node)
@@ -227,9 +251,28 @@ export const NodeCard = memo<NodeCardProps>(function NodeCard({ node, latencyTra
               />
             ))}
           </div>
-          {/* 网络质量区域 — Uptime Robot 风格 */}
+          {/* 网络质量区域 — Uptime Robot 风格；仅开启多维探测的机器在卡片内显示切换 */}
           <div className="flex flex-col gap-[6px]">
-            <span className="text-xs text-muted-foreground">网络质量 (24h)</span>
+            <div className="flex items-center justify-between gap-1.5 min-h-[20px]">
+              <span className="text-xs text-muted-foreground truncate">
+                {!canSwitchDim && availableDims.length === 1 && activeDim !== 'v4_icmp'
+                  ? `网络质量 · ${LATENCY_DIM_META[activeDim].shortLabel} (24h)`
+                  : '网络质量 (24h)'}
+              </span>
+              {canSwitchDim ? (
+                <LatencyDimToggle
+                  dims={availableDims}
+                  value={activeDim}
+                  onChange={setPickedDim}
+                  size="xs"
+                />
+              ) : (
+                <NetworkDiagBadges diagnosis={diagnosis} />
+              )}
+            </div>
+            {canSwitchDim && diagnosis && diagnosis.level !== 'ok' && (
+              <NetworkDiagBadges diagnosis={diagnosis} onSelectDim={setPickedDim} />
+            )}
             {hasNetworkQuality ? (
               <div className="flex flex-col gap-[6px] w-full">
                 {(['cm', 'cu', 'ct'] as IspKey[]).map(ispKey => {
@@ -255,7 +298,7 @@ export const NodeCard = memo<NodeCardProps>(function NodeCard({ node, latencyTra
             ) : (
               <div className="h-[40px] flex items-center justify-center gap-1.5 text-muted-foreground/40">
                 <Info className="h-3.5 w-3.5" />
-                <span className="text-xs">此服务器未开启ICMP ping监控</span>
+                <span className="text-xs">此服务器未开启网络质量监控</span>
               </div>
             )}
           </div>

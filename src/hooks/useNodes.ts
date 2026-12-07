@@ -2,10 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import { BackendPool } from '../api/pool'
 import { dynamicSummaryMulti, kvGetMulti, listAgentUuids, staticDataMulti, taskQuery } from '../api/methods'
-import { buildLatencyTracks } from '../utils/latency'
 import type { LatencyTracks } from '../utils/latency'
-import { mergeLatencyRows, nextFetchWindow } from '../utils/latencyBuffer'
-import type { LatencyBuffer } from '../utils/latencyBuffer'
+import { createLatencyPoller } from '../utils/latencyLoader'
+import {
+  EMPTY_DIAGNOSIS,
+  diagnoseNetwork,
+  hasTracksData,
+  hydrateSummaryTracks,
+  type LatencySummaryKv,
+  type NodeLatencyBundle,
+} from '../utils/latencySummary'
 import { billedTraffic } from '../utils/derive'
 import { isOnline } from '../utils/status'
 import { currentCycleId } from '../utils/trafficCycle'
@@ -49,7 +55,6 @@ const META_KEYS = EDITABLE_META_KEYS
 const DYN_INTERVAL_MS = 2000
 const LATENCY_INTERVAL_MS = 30_000
 const LATENCY_QUERY_TIMEOUT = 10_000
-const LATENCY_WINDOW_MS = 24 * 60 * 60 * 1000
 // 节点列表是整页的入口，拿不到就什么都拉不了、页面一直停在「暂无节点」。
 // 首连抖动、后端正忙都会让它超时，按退避重试几次再报错
 const LIST_RETRY_DELAYS_MS = [2000, 5000, 10_000]
@@ -234,7 +239,8 @@ export function useNodes(config: SiteConfig | null) {
   const [metaHydrated, setMetaHydrated] = useState(false)
   const [tick, setTick] = useState(0)
   const [pool, setPool] = useState<BackendPool | null>(null)
-  const [latencyTracks, setLatencyTracks] = useState<Map<string, LatencyTracks>>(new Map())
+  const [latencySummaries, setLatencySummaries] = useState<Map<string, LatencySummaryKv>>(new Map())
+  const [legacyLatencyTracks, setLegacyLatencyTracks] = useState<Map<string, LatencyTracks>>(new Map())
   const [monthlyTraffic, setMonthlyTraffic] = useState<Map<string, MonthlyTraffic>>(new Map())
   const [dailyTraffic, setDailyTraffic] = useState<Map<string, MonthlyTraffic>>(new Map())
   const [calendarMonthTraffic, setCalendarMonthTraffic] = useState<Map<string, MonthlyTraffic>>(new Map())
@@ -251,6 +257,8 @@ export function useNodes(config: SiteConfig | null) {
     // 新配置使用新一代日缓存，不与上一 effect 的响应或版本基线混合。
     setDailyTraffic(new Map())
     setDailyHistory(new Map())
+    setLatencySummaries(new Map())
+    setLegacyLatencyTracks(new Map())
     // config.json 还没到：保持 loading。
     // 否则这里会把 loading 置为 false 且再不置回，导致 config 到达后
     // hasNodes 仍为 false、loading 已 false —— 页面闪现一下"暂无节点"，
@@ -467,8 +475,17 @@ export function useNodes(config: SiteConfig | null) {
       })
     }
 
-    // 每节点一份 24h 原始行缓存：首轮拉满，之后只补增量（见 latencyBuffer）
-    const latencyBufs = new Map<string, LatencyBuffer>()
+    // 每个主控源独立维护一份 KV 优先 + legacy 增量回退拉取器
+    const latencyPollers = new Map<string, ReturnType<typeof createLatencyPoller>>()
+    for (const entry of pool.entries) {
+      latencyPollers.set(
+        entry.name,
+        createLatencyPoller({
+          kvGet: items => kvGetMulti(entry.client, items),
+          taskQuery: conditions => taskQuery(entry.client, conditions, LATENCY_QUERY_TIMEOUT),
+        }),
+      )
+    }
     let latencyBusy = false
 
     const tickLatency = async () => {
@@ -476,48 +493,36 @@ export function useNodes(config: SiteConfig | null) {
       if (!pool || document.hidden || latencyBusy) return
       latencyBusy = true
       const now = Date.now()
-      const updates = new Map<string, LatencyTracks>()
+      const kvUpdates = new Map<string, LatencySummaryKv>()
+      const legacyUpdates = new Map<string, LatencyTracks>()
 
       try {
         await Promise.allSettled(
           pool.entries.map(async entry => {
             const uuids = sourceUuids.get(entry.name) || []
             if (!uuids.length) return
-
-            const batchSize = 20
-            for (let i = 0; i < uuids.length; i += batchSize) {
-              const batch = uuids.slice(i, i + batchSize)
-              const results = await Promise.allSettled(
-                batch.map(async uuid => {
-                  const buf = latencyBufs.get(uuid)
-                  const rows = await taskQuery(
-                    entry.client,
-                    [{ uuid }, { timestamp_from_to: nextFetchWindow(buf, now, LATENCY_WINDOW_MS) }, { type: 'ping' }, { limit: 6000 }],
-                    LATENCY_QUERY_TIMEOUT,
-                  )
-                  // 失败的节点保持旧缓存不动，下一轮从旧截止时间补拉，不会漏段
-                  const next = mergeLatencyRows(buf, rows, now, LATENCY_WINDOW_MS)
-                  latencyBufs.set(uuid, next)
-                  const agent = agentsRef.current.get(uuid)
-                  const region = agent?.meta?.region
-                  const tracks = buildLatencyTracks(next.rows, region, 24, 3600000)
-                  return { uuid, tracks, hasData: next.rows.length > 0 }
-                }),
-              )
-              for (const r of results) {
-                if (r.status === 'fulfilled') {
-                  updates.set(r.value.uuid, r.value.hasData ? r.value.tracks : {})
-                }
-              }
-            }
+            const poller = latencyPollers.get(entry.name)
+            if (!poller) return
+            const res = await poller.pollSource({
+              source: entry.name,
+              uuids,
+              now,
+              getRegion: uuid => agentsRef.current.get(uuid)?.meta?.region,
+            })
+            if (res.skipped) return
+            for (const [u, s] of res.kvUpdates) kvUpdates.set(u, s)
+            for (const [u, t] of res.legacyUpdates) legacyUpdates.set(u, t)
           }),
         )
       } finally {
         latencyBusy = false
       }
 
-      if (updates.size > 0) {
-        setLatencyTracks(prev => new Map([...prev, ...updates]))
+      if (!disposed && kvUpdates.size > 0) {
+        setLatencySummaries(prev => new Map([...prev, ...kvUpdates]))
+      }
+      if (!disposed && legacyUpdates.size > 0) {
+        setLegacyLatencyTracks(prev => new Map([...prev, ...legacyUpdates]))
       }
     }
 
@@ -648,5 +653,64 @@ export function useNodes(config: SiteConfig | null) {
     }
   }, [])
 
-  return { nodes, errors, loading, pool, latencyTracks, metaHydrated, refreshNodeMeta }
+  // 仅在节点在线状态实际翻转时才换新引用，避免 2 秒动态刷新击穿 NodeCard 的 memo
+  const onlineCacheRef = useRef<Map<string, boolean>>(new Map())
+  const onlineByUuid = useMemo(() => {
+    const prev = onlineCacheRef.current
+    let changed = prev.size !== nodes.size
+    if (!changed) {
+      for (const [uuid, n] of nodes) {
+        if (prev.get(uuid) !== n.online) {
+          changed = true
+          break
+        }
+      }
+    }
+    if (!changed) return prev
+    const next = new Map<string, boolean>()
+    for (const [uuid, n] of nodes) next.set(uuid, n.online)
+    onlineCacheRef.current = next
+    return next
+  }, [nodes])
+
+  const hourSlot = useMemo(() => Math.floor(Date.now() / 3_600_000), [tick])
+
+  const latencyBundles = useMemo(() => {
+    const now = hourSlot * 3_600_000
+    const out = new Map<string, NodeLatencyBundle>()
+    for (const [uuid, agent] of agents) {
+      const online = onlineByUuid.get(uuid) ?? false
+      const summary = latencySummaries.get(uuid)
+      if (summary) {
+        const dims = hydrateSummaryTracks(summary, agent.meta?.region, now)
+        out.set(uuid, {
+          dims,
+          diagnosis: diagnoseNetwork(dims, online),
+          source: 'kv',
+          updatedAt: summary.updatedAt,
+        })
+        continue
+      }
+      const legacy = legacyLatencyTracks.get(uuid)
+      if (legacy) {
+        out.set(uuid, {
+          dims: hasTracksData(legacy) ? { v4_icmp: legacy } : {},
+          diagnosis: EMPTY_DIAGNOSIS,
+          source: 'legacy',
+        })
+      }
+    }
+    return out
+  }, [agents, onlineByUuid, latencySummaries, legacyLatencyTracks, hourSlot])
+
+  const latencyTracks = useMemo(() => {
+    const out = new Map<string, LatencyTracks>()
+    for (const [uuid, bundle] of latencyBundles) {
+      const tracks = bundle.dims.v4_tcp ?? bundle.dims.v4_icmp ?? bundle.dims.v6_tcp
+      if (tracks) out.set(uuid, tracks)
+    }
+    return out
+  }, [latencyBundles])
+
+  return { nodes, errors, loading, pool, latencyTracks, latencyBundles, metaHydrated, refreshNodeMeta }
 }

@@ -24,7 +24,7 @@ const MORANDI = {
 }
 
 function isDarkMode() {
-  return document.documentElement.classList.contains('dark')
+  return typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
 }
 
 function resolveColor(b: TrackBlock | null, mode: 'latency' | 'loss'): string {

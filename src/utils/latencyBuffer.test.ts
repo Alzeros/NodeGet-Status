@@ -80,11 +80,14 @@ describe('mergeLatencyRows', () => {
     expect(next.fetchedTo).toBe(T0)
   })
 
-  test('只保留分桶用得到的字段', () => {
+  test('只保留分桶用得到的字段；preserveEventType=true 时保留 task_event_type', () => {
     const [r] = mergeLatencyRows(undefined, [row(1, T0)], T0, DAY).rows
     expect(r).not.toHaveProperty('task_event_type')
     expect(r).not.toHaveProperty('error_message')
     expect(r).toMatchObject({ task_id: 1, timestamp: T0, success: true, cron_source: SOURCES[0], task_event_result: { ping: 100 } })
+
+    const [kept] = mergeLatencyRows(undefined, [row(2, T0, { task_event_type: { tcp_ping: 'cq-cm-v6.ip.zstaticcdn.com:443' } })], T0, DAY, true).rows
+    expect(kept.task_event_type).toEqual({ tcp_ping: 'cq-cm-v6.ip.zstaticcdn.com:443' })
   })
 
   test('秒级时间戳也按毫秒口径裁剪', () => {

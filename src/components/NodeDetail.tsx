@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, ChevronDown, ChevronUp, EyeOff, Pencil } from 'lucide-react'
+import { AlertTriangle, ArrowRight, ChevronDown, ChevronUp, EyeOff, Pencil } from 'lucide-react'
 import {
   Area,
   AreaChart,
@@ -17,6 +17,8 @@ import { Card } from './ui/card'
 import { Flag } from './Flag'
 import { StatusDot } from './StatusDot'
 import { DistroLogo } from './DistroLogo'
+import { UptimeBar } from './UptimeBar'
+import { NetworkDiagBadges } from './NetworkDiagBadges'
 import { bytes, pct, relativeAge, uptime } from '../utils/format'
 import { deriveUsage, displayName, osLabel, virtLabel } from '../utils/derive'
 import { cycleProgress, hasCost, remainingDays, remainingValue } from '../utils/cost'
@@ -28,8 +30,18 @@ import {
   buildLatencyChart,
   preprocessLatencyData,
   computeLatencyStats,
+  formatIspLatencyTitle,
+  formatIspLatencyTriplet,
+  type IspKey,
   type LatencyStats,
 } from '../utils/latency'
+import {
+  LATENCY_DIM_META,
+  filterRowsByIpVersion,
+  getAvailableLatencyDims,
+  type LatencyIpFilter,
+  type NodeLatencyBundle,
+} from '../utils/latencySummary'
 import { useNodeLatency, type LatencyTimeRange } from '../hooks/useNodeLatency'
 import type { BackendPool } from '../api/pool'
 import type { HistorySample, LatencyType, Node, NodeMeta, TaskQueryResult } from '../types'
@@ -46,6 +58,8 @@ interface Props {
   onClose: () => void
   showSource?: boolean
   pool: BackendPool | null
+  /** 24h 预聚合三维延迟与诊断结果（零请求即可渲染总览） */
+  latencyBundle?: NodeLatencyBundle
   /** 传入时在头部显示异常原因徽章（如「CPU 高负载」） */
   status?: NodeStatusCategory
   counters?: AbnormalCounters
@@ -55,14 +69,32 @@ interface Props {
   suspended?: boolean
 }
 
-export function NodeDetail({ node, onClose, showSource, pool, status, counters, onEdit, suspended = false }: Props) {
+const OVERVIEW_ISPS: IspKey[] = ['cm', 'cu', 'ct']
+const EMPTY_OVERVIEW_BLOCKS = Array.from({ length: 24 }, () => null)
+
+export function NodeDetail({
+  node,
+  onClose,
+  showSource,
+  pool,
+  latencyBundle,
+  status,
+  counters,
+  onEdit,
+  suspended = false,
+}: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const headerRef = useRef<HTMLDivElement>(null)
   const [stuck, setStuck] = useState(false)
   const [timeRange, setTimeRange] = useState<LatencyTimeRange>('1h')
   const [tcpExpanded, setTcpExpanded] = useState(false)
   const [pingExpanded, setPingExpanded] = useState(false)
+  const [tcpIpFilter, setTcpIpFilter] = useState<LatencyIpFilter>('all')
   const [smoothCurve, setSmoothCurve] = useState(true)
+
+  useEffect(() => {
+    setTcpIpFilter('all')
+  }, [node?.uuid])
 
   useEffect(() => {
     if (!node || suspended) return
@@ -86,14 +118,25 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters, 
     return () => window.removeEventListener('scroll', onScroll)
   }, [node])
 
-  const { pingData, tcpData, loading: latencyLoading, initialized: latencyInitialized } = useNodeLatency(
+  // 仅当用户展开对应卡片时才查询原始 task_query，默认折叠零请求
+  const { pingData, tcpData, pingLoading, tcpLoading } = useNodeLatency(
     pool,
     node?.source ?? null,
     node?.uuid ?? null,
     timeRange,
+    { pingEnabled: pingExpanded, tcpEnabled: tcpExpanded },
+  )
+
+  const filteredTcpData = useMemo(
+    () => filterRowsByIpVersion(tcpData, tcpIpFilter),
+    [tcpData, tcpIpFilter],
   )
 
   if (!node) return null
+
+  const diagnosis = latencyBundle?.diagnosis
+  const availableOverviewDims = getAvailableLatencyDims(latencyBundle)
+  const hasAnyOverviewDim = availableOverviewDims.length > 0
 
   const u = deriveUsage(node)
   const d = node.dynamic
@@ -169,6 +212,7 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters, 
               })}
             </div>
           )}
+          <NetworkDiagBadges diagnosis={diagnosis} />
           <span className="hidden md:inline truncate text-xs font-mono text-muted-foreground">
             {node.uuid}
           </span>
@@ -262,6 +306,80 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters, 
           </Section>
         )}
 
+        {/* 网络质量总览 (24h)：仅渲染此机器实际开启的维度，零额外请求 */}
+        {hasAnyOverviewDim && (
+          <Section title="网络质量总览 (24h)">
+            {diagnosis && diagnosis.level !== 'ok' && (
+              <div
+                className={cn(
+                  'mb-4 flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-xs',
+                  diagnosis.level === 'tcp_blocked'
+                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+                )}
+              >
+                <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+                <div className="space-y-1 min-w-0">
+                  <NetworkDiagBadges diagnosis={diagnosis} />
+                  {diagnosis.detail && <div className="opacity-90">{diagnosis.detail}</div>}
+                </div>
+              </div>
+            )}
+            <div
+              className={cn(
+                'grid grid-cols-1 gap-4',
+                availableOverviewDims.length === 2 && 'lg:grid-cols-2',
+                availableOverviewDims.length >= 3 && 'lg:grid-cols-3',
+              )}
+            >
+              {availableOverviewDims.map(dim => {
+                const tracks = latencyBundle?.dims[dim]
+                const triplet = formatIspLatencyTriplet(tracks)
+                const tripletTitle = formatIspLatencyTitle(tracks)
+                const loss = diagnosis?.recentLoss[dim]
+                return (
+                  <div key={dim} className="rounded-xl border border-border/60 p-3.5 flex flex-col gap-2.5 min-w-0">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-semibold shrink-0">{LATENCY_DIM_META[dim].label}</span>
+                      <span
+                        className="font-mono text-[11px] tabular-nums text-muted-foreground truncate"
+                        title={tripletTitle}
+                      >
+                        {triplet ? `均值 ${triplet}` : '近期无回包'}
+                        {loss != null && loss > 0 && (
+                          <span className={cn('ml-1.5', loss >= 0.5 ? 'text-rose-500' : 'text-amber-500')}>
+                            丢 {(loss * 100).toFixed(0)}%
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      {OVERVIEW_ISPS.map(isp => {
+                        const track = tracks?.[isp]
+                        return (
+                          <div key={isp} className="flex items-center gap-2">
+                            <span className="w-7 shrink-0 text-[10px] font-semibold text-muted-foreground text-center">
+                              {track?.shortLabel ?? isp.toUpperCase()}
+                            </span>
+                            <div className="flex-1 min-w-0">
+                              <UptimeBar
+                                blocks={track?.blocks ?? EMPTY_OVERVIEW_BLOCKS}
+                                ispLabel={track?.label}
+                                barHeight={10}
+                                mode="latency"
+                              />
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </Section>
+        )}
+
         {/* 时间范围选择器 + 平滑曲线开关（展开任意一个时显示） */}
         {(tcpExpanded || pingExpanded) && (
           <div className="flex items-center gap-3 flex-wrap">
@@ -304,7 +422,7 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters, 
           </div>
         )}
 
-        {/* TCP Ping 可折叠卡片 */}
+        {/* TCP Ping 可折叠卡片（展开时懒加载） */}
         <Card className="overflow-hidden">
           <button
             onClick={() => setTcpExpanded(!tcpExpanded)}
@@ -312,20 +430,64 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters, 
           >
             <div className="flex items-center gap-2">
               <span className="text-sm font-medium">TCP Ping</span>
-              {tcpExpanded && (
-                <span className="text-xs text-muted-foreground">
-                  {timeRange === '1h' ? '近 1 小时' : timeRange === '6h' ? '近 6 小时' : '近 24 小时'}
-                </span>
-              )}
+              <span className="text-xs text-muted-foreground">
+                {tcpExpanded
+                  ? timeRange === '1h'
+                    ? '近 1 小时'
+                    : timeRange === '6h'
+                      ? '近 6 小时'
+                      : '近 24 小时'
+                  : '展开按需加载'}
+              </span>
             </div>
             {tcpExpanded ? <ChevronUp className="h-4 w-4 text-muted-foreground" /> : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
           </button>
           {tcpExpanded && (
             <div className="border-t">
+              <div className="flex items-center justify-between gap-2 px-5 pt-4 pb-1 flex-wrap">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span className="text-xs text-muted-foreground">IP 协议筛选</span>
+                  <span className="inline-flex items-center gap-2 text-[11px] text-muted-foreground/75">
+                    <span className="inline-flex items-center gap-1">
+                      <svg width="14" height="4" viewBox="0 0 14 4" aria-hidden="true">
+                        <line x1="0" y1="2" x2="14" y2="2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                      </svg>
+                      IPv4
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <svg width="14" height="4" viewBox="0 0 14 4" aria-hidden="true">
+                        <line x1="0" y1="2" x2="14" y2="2" stroke="currentColor" strokeWidth="1.8" strokeDasharray="3.5 2" />
+                      </svg>
+                      IPv6
+                    </span>
+                  </span>
+                </div>
+                <div className="inline-flex rounded-lg bg-secondary/40 p-0.5">
+                  {([
+                    { value: 'all' as const, label: '全部' },
+                    { value: 'v4' as const, label: 'IPv4' },
+                    { value: 'v6' as const, label: 'IPv6' },
+                  ]).map(item => (
+                    <button
+                      key={item.value}
+                      type="button"
+                      onClick={() => setTcpIpFilter(item.value)}
+                      className={cn(
+                        'px-2.5 py-0.5 text-xs rounded-md transition-colors',
+                        tcpIpFilter === item.value
+                          ? 'bg-primary text-primary-foreground font-medium shadow-sm'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <LatencyBlock
-                rows={tcpData}
+                rows={filteredTcpData}
                 type="tcp_ping"
-                loading={latencyLoading}
+                loading={tcpLoading}
                 timeRangeLabel={timeRange === '1h' ? '近 1 小时' : timeRange === '6h' ? '近 6 小时' : '近 24 小时'}
                 timeRange={timeRange}
                 smoothCurve={smoothCurve}
@@ -334,19 +496,23 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters, 
           )}
         </Card>
 
-        {/* Ping 可折叠卡片 */}
+        {/* Ping 可折叠卡片（展开时懒加载） */}
         <Card className="overflow-hidden">
           <button
             onClick={() => setPingExpanded(!pingExpanded)}
             className="w-full flex items-center justify-between px-5 py-4 hover:bg-muted/50 transition-colors"
           >
             <div className="flex items-center gap-2">
-              <span className="text-sm font-medium">Ping</span>
-              {pingExpanded && (
-                <span className="text-xs text-muted-foreground">
-                  {timeRange === '1h' ? '近 1 小时' : timeRange === '6h' ? '近 6 小时' : '近 24 小时'}
-                </span>
-              )}
+              <span className="text-sm font-medium">ICMP Ping</span>
+              <span className="text-xs text-muted-foreground">
+                {pingExpanded
+                  ? timeRange === '1h'
+                    ? '近 1 小时'
+                    : timeRange === '6h'
+                      ? '近 6 小时'
+                      : '近 24 小时'
+                  : '展开按需加载'}
+              </span>
             </div>
             {pingExpanded ? <ChevronUp className="h-4 w-4 text-muted-foreground" /> : <ChevronDown className="h-4 w-4 text-muted-foreground" />}
           </button>
@@ -355,7 +521,7 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters, 
               <LatencyBlock
                 rows={pingData}
                 type="ping"
-                loading={latencyLoading}
+                loading={pingLoading}
                 timeRangeLabel={timeRange === '1h' ? '近 1 小时' : timeRange === '6h' ? '近 6 小时' : '近 24 小时'}
                 timeRange={timeRange}
                 smoothCurve={smoothCurve}
@@ -655,14 +821,16 @@ function LatencyBlock({ timeRangeLabel, timeRange, rows, type, loading, smoothCu
                   isAnimationActive={false}
                 />
               ))}
-              {/* 线条 */}
+              {/* 线条：IPv4 实线、IPv6 虚线，颜色固定绑定运营商（电信蓝/移动绿/联通红） */}
               {visibleSeries.map(s => (
                 <Line
                   key={`line-${s.name}`}
                   type="monotone"
                   dataKey={s.name}
+                  name={s.label}
                   stroke={s.color}
                   strokeWidth={2}
+                  strokeDasharray={s.ipVersion === 'v6' ? '5 3' : undefined}
                   dot={false}
                   activeDot={{ r: 5 }}
                   connectNulls
@@ -710,22 +878,32 @@ function LatencyStatsRow({
   hidden: boolean
   onToggle: () => void
 }) {
-  const { name, color, avg, jitter, lossRate } = stat
+  const { name, label, color, ipVersion, avg, jitter, lossRate } = stat
+  const isV6 = ipVersion === 'v6'
 
   return (
     <div
       onClick={onToggle}
+      title={name !== label ? name : undefined}
       className={cn(
         'flex items-center px-2 py-1 rounded-md text-xs cursor-pointer select-none transition-opacity hover:bg-muted/60',
         hidden && 'opacity-35',
       )}
     >
       <span className="flex items-center gap-2 flex-1 min-w-0">
-        <span
-          className="inline-block w-4 h-0.5 rounded-full shrink-0"
-          style={{ background: color }}
-        />
-        <span className="truncate">{name}</span>
+        <svg width="20" height="6" viewBox="0 0 20 6" className="shrink-0" aria-hidden="true">
+          <line
+            x1="0"
+            y1="3"
+            x2="20"
+            y2="3"
+            stroke={color}
+            strokeWidth="2"
+            strokeDasharray={isV6 ? '4 2.5' : undefined}
+            strokeLinecap={isV6 ? undefined : 'round'}
+          />
+        </svg>
+        <span className="truncate">{label}</span>
       </span>
       <span className="w-20 text-right tabular-nums font-mono">
         {avg != null ? ms(avg) : '—'}

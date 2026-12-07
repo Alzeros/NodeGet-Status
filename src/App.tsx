@@ -28,6 +28,7 @@ const WorldMap = lazy(() =>
 import { useStableStatus } from './hooks/useStableStatus'
 import { deriveUsage, displayName } from './utils/derive'
 import { avgLatency } from './utils/latency'
+import { pickNodeDefaultDim } from './utils/latencySummary'
 import { remainingDays } from './utils/cost'
 import { computeGlobalStats } from './utils/globalStats'
 import { SORT_NATURAL_DIR } from './utils/tableSort'
@@ -81,7 +82,7 @@ const SEVERITY: Record<NodeStatusCategory, number> = { normal: 0, offline: 1, wa
 
 export function App() {
   const { config, error: configError } = useConfig()
-  const { nodes, errors, loading, pool, latencyTracks, metaHydrated, refreshNodeMeta } = useNodes(config)
+  const { nodes, errors, loading, pool, latencyBundles, metaHydrated, refreshNodeMeta } = useNodes(config)
   const admin = useAdminAuth(pool)
   const { counters: stableCounters, statuses: stableStatuses } = useStableStatus(nodes)
   const bandwidthHistoryRef = useRef<number[]>([])
@@ -288,7 +289,12 @@ export function App() {
     // 延迟/到期在比较器里现算太浪费（延迟要扫 3×24 个块，到期要解析日期），先算好查表
     const latencyOf =
       sort === 'latency'
-        ? new Map(arr.map(n => [n.uuid, avgLatency(latencyTracks.get(n.uuid))]))
+        ? new Map(
+            arr.map(n => {
+              const bundle = latencyBundles.get(n.uuid)
+              return [n.uuid, avgLatency(bundle?.dims[pickNodeDefaultDim(bundle)])]
+            }),
+          )
         : null
     const daysOf =
       sort === 'expire'
@@ -336,7 +342,7 @@ export function App() {
 
       return cmp || displayName(a).localeCompare(displayName(b))
     })
-  }, [nodes, includeHidden, activeQuery, activeTag, activeRegion, activeStatus, sort, sortDir, regions, stableStatuses, latencyTracks])
+  }, [nodes, includeHidden, activeQuery, activeTag, activeRegion, activeStatus, sort, sortDir, regions, stableStatuses, latencyBundles])
 
   // 大盘视图（分析/地图）严格保持仅统计公开节点，解锁前后统计口径不跳变
   const publicList = useMemo(() => list.filter(n => !n.meta?.hidden), [list])
@@ -759,7 +765,7 @@ export function App() {
                           <NodeCard
                             key={n.uuid}
                             node={n}
-                            latencyTracks={latencyTracks.get(n.uuid)}
+                            latencyBundle={latencyBundles.get(n.uuid)}
                             status={stableStatuses.get(n.uuid)}
                             counters={stableCounters.get(n.uuid)}
                             onEdit={admin.getSession(n.source) ? openEditor : undefined}
@@ -769,7 +775,7 @@ export function App() {
                     ) : (
                       <NodeTable
                         nodes={list}
-                        latencyTracks={latencyTracks}
+                        latencyBundles={latencyBundles}
                         statuses={stableStatuses}
                         counters={stableCounters}
                         sort={sort}
@@ -835,6 +841,7 @@ export function App() {
                 }}
                 showSource={(config.site_tokens?.length ?? 0) > 1}
                 pool={pool}
+                latencyBundle={latencyBundles.get(selectedNode.uuid)}
                 status={stableStatuses.get(selectedNode.uuid)}
                 counters={stableCounters.get(selectedNode.uuid)}
                 onEdit={admin.getSession(selectedNode.source) ? () => openEditor(selectedNode) : undefined}

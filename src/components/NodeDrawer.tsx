@@ -1,6 +1,6 @@
-import { useEffect, useMemo, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowDown, ArrowRight, ArrowUp, EyeOff, Info, Pencil, X } from 'lucide-react'
+import { AlertTriangle, ArrowDown, ArrowRight, ArrowUp, EyeOff, Info, Pencil, X } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { Badge } from './ui/badge'
 import { Progress } from './ui/progress'
@@ -8,6 +8,7 @@ import { Flag } from './Flag'
 import { StatusDot } from './StatusDot'
 import { DistroLogo } from './DistroLogo'
 import { UptimeBar } from './UptimeBar'
+import { NetworkDiagBadges } from './NetworkDiagBadges'
 import { bytes, pct, relativeAge, uptime } from '../utils/format'
 import { daysUntilNextReset, nextCycleStartId } from '../utils/trafficCycle'
 import { cpuLabel, deriveUsage, displayName, osLabel, virtLabel } from '../utils/derive'
@@ -15,12 +16,29 @@ import { hasCost, remainingDays } from '../utils/cost'
 import { cn, loadColor } from '../utils/cn'
 import { getStatusReasons } from '../utils/stableStatus'
 import type { AbnormalCounters, NodeStatusCategory } from '../utils/stableStatus'
-import type { IspKey, LatencyTrack, LatencyTracks } from '../utils/latency'
+import {
+  avgTrackLatency,
+  formatIspLatencyTitle,
+  formatIspLatencyTriplet,
+  type IspKey,
+  type LatencyTrack,
+  type LatencyTracks,
+} from '../utils/latency'
+import {
+  LATENCY_DIM_META,
+  getAvailableLatencyDims,
+  hasTracksData,
+  pickNodeDefaultDim,
+  type LatencyDim,
+  type NodeLatencyBundle,
+} from '../utils/latencySummary'
 import type { Node } from '../types'
 
 export interface NodeDrawerProps {
   node: Node
   latencyTracks?: LatencyTracks
+  latencyBundle?: NodeLatencyBundle
+  initialDim?: LatencyDim
   status?: NodeStatusCategory
   counters?: AbnormalCounters
   showSource?: boolean
@@ -50,19 +68,6 @@ function valueColor(v?: number | null) {
   return ''
 }
 
-function trackAvg(track?: LatencyTrack) {
-  if (!track) return null
-  let sum = 0
-  let n = 0
-  for (const b of track.blocks) {
-    if (b && b.status !== 'empty' && b.avg != null && b.avg > 0) {
-      sum += b.avg
-      n++
-    }
-  }
-  return n ? sum / n : null
-}
-
 function hhmm(t: number) {
   return new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
 }
@@ -74,7 +79,9 @@ function hhmm(t: number) {
  */
 export function NodeDrawer({
   node,
-  latencyTracks,
+  latencyTracks: legacyTracks,
+  latencyBundle,
+  initialDim,
   status,
   counters,
   showSource,
@@ -82,6 +89,20 @@ export function NodeDrawer({
   onOpenFull,
   onEdit,
 }: NodeDrawerProps) {
+  const availableDims = getAvailableLatencyDims(latencyBundle)
+  const defaultDim = initialDim ?? pickNodeDefaultDim(latencyBundle)
+  const [pickedDim, setPickedDim] = useState<LatencyDim | null>(null)
+  useEffect(() => {
+    setPickedDim(null)
+  }, [initialDim, node.uuid])
+
+  const activeDim: LatencyDim =
+    pickedDim && (hasTracksData(latencyBundle?.dims[pickedDim]) || (pickedDim === 'v4_icmp' && Boolean(legacyTracks)))
+      ? pickedDim
+      : defaultDim
+
+  const latencyTracks = latencyBundle?.dims[activeDim] ?? (activeDim === 'v4_icmp' ? legacyTracks : undefined)
+  const diagnosis = latencyBundle?.diagnosis
   // 抽屉占满高度，后面的表格不该跟着滚。锁与解锁必须只跑一次，
   // 否则 onClose 换引用时会把"hidden"当成原值记下来，关掉后页面就锁死了
   useEffect(() => {
@@ -304,10 +325,88 @@ export function NodeDrawer({
           />
         </div>
 
-        {/* 延迟趋势与三网块条：一个看走势，一个看是哪家网络 */}
+        {/* 多维网络快览（仅该机开启 ≥2 个维度时显示）+ 延迟趋势与三网块条：切维度零请求 */}
         <div className="grid grid-cols-1 gap-3">
+          {availableDims.length > 1 && (
+            <div
+              className={cn(
+                'grid gap-2',
+                availableDims.length === 2 ? 'grid-cols-2' : 'grid-cols-3',
+              )}
+            >
+              {availableDims.map(dim => {
+                const dimTracks = latencyBundle?.dims[dim] ?? (dim === 'v4_icmp' ? legacyTracks : undefined)
+                const hasDim = hasTracksData(dimTracks)
+                const triplet = formatIspLatencyTriplet(dimTracks)
+                const tripletTitle = formatIspLatencyTitle(dimTracks)
+                const recentLoss = diagnosis?.recentLoss[dim]
+                const dotClass = !hasDim
+                  ? 'bg-muted-foreground/30'
+                  : recentLoss != null && recentLoss >= 0.5
+                    ? 'bg-rose-500'
+                    : recentLoss != null && recentLoss >= 0.1
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+                const selected = activeDim === dim
+                return (
+                  <button
+                    key={dim}
+                    type="button"
+                    title={tripletTitle}
+                    onClick={() => setPickedDim(dim)}
+                    className={cn(
+                      'rounded-xl border px-2.5 py-2 text-left transition-colors min-w-0',
+                      selected
+                        ? 'border-primary/50 bg-primary/8 shadow-sm'
+                        : 'border-border/60 hover:bg-muted/40',
+                    )}
+                  >
+                    <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotClass)} />
+                      <span className="truncate font-medium">{LATENCY_DIM_META[dim].shortLabel}</span>
+                    </div>
+                    <div className="mt-1 flex items-baseline justify-between gap-1 font-mono tabular-nums">
+                      <span className="text-xs font-semibold truncate">
+                        {triplet ?? (hasDim ? '高丢包' : '—')}
+                      </span>
+                      {recentLoss != null && recentLoss > 0 && (
+                        <span
+                          className={cn(
+                            'text-[10px] shrink-0',
+                            recentLoss >= 0.5 ? 'text-rose-500' : 'text-amber-500',
+                          )}
+                        >
+                          丢 {(recentLoss * 100).toFixed(0)}%
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {diagnosis && diagnosis.level !== 'ok' && (
+            <div
+              className={cn(
+                'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs',
+                diagnosis.level === 'tcp_blocked'
+                  ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+              )}
+            >
+              <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <NetworkDiagBadges diagnosis={diagnosis} />
+                </div>
+                {diagnosis.detail && <div className="text-[11px] opacity-90">{diagnosis.detail}</div>}
+              </div>
+            </div>
+          )}
+
           <Panel
-            label="24h 平均延迟"
+            label={`24h 平均延迟 · ${LATENCY_DIM_META[activeDim].label}`}
             extra={
               latestLatency != null ? (
                 <span className="font-mono tabular-nums">
@@ -356,7 +455,7 @@ export function NodeDrawer({
                     <Tooltip
                       contentStyle={TOOLTIP_STYLE}
                       labelFormatter={t => `${hhmm(Number(t))} 起 1 小时`}
-                      formatter={(v: number) => [`${v.toFixed(1)} ms`, '三网平均']}
+                      formatter={(v: number) => [`${v.toFixed(1)} ms`, `${LATENCY_DIM_META[activeDim].shortLabel} 三网平均`]}
                     />
                     <Area
                       type="monotone"
@@ -371,17 +470,17 @@ export function NodeDrawer({
                   </AreaChart>
                 </ResponsiveContainer>
               ) : (
-                <Placeholder>{hasTracks ? '延迟数据不足' : '此服务器未开启 ICMP ping 监控'}</Placeholder>
+                <Placeholder>{hasTracks ? '延迟数据不足' : LATENCY_DIM_META[activeDim].emptyHint}</Placeholder>
               )}
             </div>
           </Panel>
 
-          <Panel label="三网可用性 · 24h">
+          <Panel label={`三网可用性 · ${LATENCY_DIM_META[activeDim].label} · 24h`}>
             {hasTracks ? (
               <div className="flex flex-col gap-2">
                 {ISP_ORDER.map(key => {
                   const track = latencyTracks?.[key]
-                  const avg = trackAvg(track)
+                  const avg = avgTrackLatency(track)
                   return (
                     <div key={key} className="flex items-center gap-2">
                       <span className="w-8 shrink-0 text-[11px] text-muted-foreground">
@@ -404,7 +503,7 @@ export function NodeDrawer({
               </div>
             ) : (
               <div className="h-[60px]">
-                <Placeholder>此服务器未开启 ICMP ping 监控</Placeholder>
+                <Placeholder>{LATENCY_DIM_META[activeDim].emptyHint}</Placeholder>
               </div>
             )}
 

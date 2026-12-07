@@ -1,21 +1,65 @@
 import { REGION_BASELINE } from './cn'
 import type { LatencyType, TaskQueryResult } from '../types'
 
-const COLORS = [
-  '#3b82f6',
-  '#10b981',
-  '#f59e0b',
-  '#ef4444',
+export type LatencyIpVersion = 'v4' | 'v6'
+
+// 运营商固定配色：电信蓝、移动绿、联通红，保证 ICMP / TCP / v6 曲线配色全局一致
+export const ISP_COLORS: Record<IspKey, string> = {
+  ct: '#3b82f6',
+  cm: '#10b981',
+  cu: '#ef4444',
+}
+
+// 非三网自定义探测任务使用不与三网撞色的兜底色板
+const FALLBACK_COLORS = [
   '#8b5cf6',
+  '#f59e0b',
   '#06b6d4',
   '#ec4899',
   '#14b8a6',
 ]
 
+const V6_TOKEN_RE = /(?:^|[^a-z0-9]|ping|tcp|ip)v6(?:$|[^a-z0-9])/i
+
+function extractTargetText(taskEventType: unknown): string {
+  if (!taskEventType) return ''
+  if (typeof taskEventType === 'string') return taskEventType
+  if (typeof taskEventType !== 'object') return ''
+  const obj = taskEventType as Record<string, unknown>
+  const val = obj.tcp_ping ?? obj.ping ?? obj.target ?? obj.host
+  if (typeof val === 'string') return val
+  if (Array.isArray(val)) return val.map(v => String(v ?? '')).join(':')
+  if (val && typeof val === 'object') {
+    const nested = val as Record<string, unknown>
+    return String(nested.host ?? nested.target ?? nested.ip ?? nested.addr ?? '')
+  }
+  return ''
+}
+
+function looksLikeIpv6Target(target: string): boolean {
+  if (!target) return false
+  // 含两个及以上冒号即为 IPv6 字面量（IPv4:port 仅 1 个冒号）
+  const colons = target.match(/:/g)?.length ?? 0
+  if (colons >= 2) return true
+  return V6_TOKEN_RE.test(target)
+}
+
+export function detectIpVersion(
+  row: Pick<TaskQueryResult, 'cron_source' | 'task_event_type'>,
+): LatencyIpVersion {
+  const target = extractTargetText(row.task_event_type)
+  if (looksLikeIpv6Target(target)) return 'v6'
+  const source = row.cron_source || ''
+  if (V6_TOKEN_RE.test(source)) return 'v6'
+  return 'v4'
+}
+
 export function latencyColor(name: string) {
+  const isp = detectIsp(name)
+  if (isp) return ISP_COLORS[isp]
   let h = 0
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0
-  return COLORS[h % COLORS.length]
+  return FALLBACK_COLORS[h % FALLBACK_COLORS.length]
 }
 
 export function normalizeTs(ts: number) {
@@ -38,9 +82,31 @@ export interface ChartPoint {
   [series: string]: number | null
 }
 
+const SOURCE_PREFIX_RE =
+  /^(?:(?:tcp[_-]?ping|tcping|icmp[_-]?ping|ping)(?:[_-]?(?:ip)?v[46])?|(?:ip)?v[46])(?:[\s_-]+|(?=\p{Script=Han}))/iu
+const TRAILING_V4_RE = /(?:[\s_-]*)(?:ip)?v4$/i
+const TRAILING_V6_RE = /(?:[\s_-]*)(?:ip)?v6$/i
+
+/** 去掉任务名开头冗余的 ping / tcping / v4 / v6 前缀，IPv6 统一在末尾标 v6（如 重庆移动 / 重庆移动v6） */
+export function formatLatencySourceLabel(name: string, ipVersion: LatencyIpVersion): string {
+  let label = name.trim()
+  for (let i = 0; i < 3; i++) {
+    const next = label.replace(SOURCE_PREFIX_RE, '').trim()
+    if (!next || next === label) break
+    label = next
+  }
+  label = label.replace(TRAILING_V4_RE, '').trim() || name
+  if (ipVersion === 'v6') {
+    label = TRAILING_V6_RE.test(label) ? label.replace(TRAILING_V6_RE, 'v6') : `${label}v6`
+  }
+  return label
+}
+
 export interface ChartSeries {
   name: string
+  label: string
   color: string
+  ipVersion: LatencyIpVersion
 }
 
 // 计算数组的 p 分位数（0-1）
@@ -174,9 +240,47 @@ function forwardFill(data: ChartPoint[], names: string[]) {
   }
 }
 
+function seriesIpVersions(rows: TaskQueryResult[]): Map<string, LatencyIpVersion> {
+  const map = new Map<string, LatencyIpVersion>()
+  for (const r of rows) {
+    const name = r.cron_source || '未知'
+    if (map.get(name) === 'v6') continue
+    map.set(name, detectIpVersion(r))
+  }
+  return map
+}
+
+const ISP_ORDER: Record<IspKey, number> = { cm: 0, cu: 1, ct: 2 }
+
+function compareLatencySeries(
+  a: { name: string; ipVersion: LatencyIpVersion },
+  b: { name: string; ipVersion: LatencyIpVersion },
+) {
+  // 1. IPv4 在前、IPv6 在后，保证单栈与双栈机器的前三行位置完全固定
+  const ipDiff = (a.ipVersion === 'v6' ? 1 : 0) - (b.ipVersion === 'v6' ? 1 : 0)
+  if (ipDiff !== 0) return ipDiff
+  // 2. 运营商固定顺序：移动 → 联通 → 电信（与卡片和总览三网块条一致），其他自定义来源沉底
+  const ia = detectIsp(a.name)
+  const ib = detectIsp(b.name)
+  const ispDiff = (ia ? ISP_ORDER[ia] : 99) - (ib ? ISP_ORDER[ib] : 99)
+  if (ispDiff !== 0) return ispDiff
+  return a.name.localeCompare(b.name)
+}
+
 export function buildLatencyChart(rows: TaskQueryResult[], type: LatencyType) {
   const names = seriesNames(rows)
-  const series: ChartSeries[] = names.map(name => ({ name, color: latencyColor(name) }))
+  const ipBySeries = seriesIpVersions(rows)
+  const series: ChartSeries[] = names
+    .map(name => {
+      const ipVersion = ipBySeries.get(name) ?? 'v4'
+      return {
+        name,
+        label: formatLatencySourceLabel(name, ipVersion),
+        color: latencyColor(name),
+        ipVersion,
+      }
+    })
+    .sort(compareLatencySeries)
   const byTs = new Map<number, ChartPoint>()
 
   for (const r of rows) {
@@ -197,7 +301,9 @@ export function buildLatencyChart(rows: TaskQueryResult[], type: LatencyType) {
 
 export interface LatencyStats {
   name: string
+  label: string
   color: string
+  ipVersion: LatencyIpVersion
   avg: number | null
   jitter: number | null
   lossRate: number
@@ -234,7 +340,46 @@ export interface LatencyTrack {
 
 export type LatencyTracks = Partial<Record<IspKey, LatencyTrack>>
 
-/** 聚合三网全部有效块的平均延迟，作为单值概览；无数据返回 null */
+/** 计算单条运营商轨道 24h 有效块的平均延迟；无有效样本返回 null */
+export function avgTrackLatency(track?: LatencyTrack): number | null {
+  if (!track) return null
+  let sum = 0
+  let count = 0
+  for (const b of track.blocks) {
+    if (b && b.status !== 'empty' && b.avg != null && b.avg > 0) {
+      sum += b.avg
+      count++
+    }
+  }
+  return count > 0 ? sum / count : null
+}
+
+/** 按 CM / CU / CT 分别计算 24h 平均延迟 */
+export function avgLatencyByIsp(tracks?: LatencyTracks): Record<IspKey, number | null> {
+  return {
+    cm: avgTrackLatency(tracks?.cm),
+    cu: avgTrackLatency(tracks?.cu),
+    ct: avgTrackLatency(tracks?.ct),
+  }
+}
+
+/** 格式化为 CM/CU/CT 顺序的三网均值字符串（如 "198/155/183ms"）；三网均无有效数据时返回 null */
+export function formatIspLatencyTriplet(tracks?: LatencyTracks): string | null {
+  const { cm, cu, ct } = avgLatencyByIsp(tracks)
+  if (cm == null && cu == null && ct == null) return null
+  const fmt = (v: number | null) => (v != null ? v.toFixed(0) : '—')
+  return `${fmt(cm)}/${fmt(cu)}/${fmt(ct)}ms`
+}
+
+/** 生成悬停提示文案，明确 CM/CU/CT 对应运营商 */
+export function formatIspLatencyTitle(tracks?: LatencyTracks): string | undefined {
+  const { cm, cu, ct } = avgLatencyByIsp(tracks)
+  if (cm == null && cu == null && ct == null) return undefined
+  const fmt = (v: number | null) => (v != null ? `${v.toFixed(0)}ms` : '—')
+  return `24h 均值 (CM/CU/CT)：移动 ${fmt(cm)} · 联通 ${fmt(cu)} · 电信 ${fmt(ct)}`
+}
+
+/** 聚合三网全部有效块的平均延迟，作为单值概览与排序依据；无数据返回 null */
 export function avgLatency(tracks?: LatencyTracks): number | null {
   if (!tracks) return null
   let sum = 0
@@ -252,10 +397,39 @@ export function avgLatency(tracks?: LatencyTracks): number | null {
   return count > 0 ? sum / count : null
 }
 
-const ISP_CONFIG: Record<IspKey, { label: string; shortLabel: string }> = {
+export const ISP_CONFIG: Record<IspKey, { label: string; shortLabel: string }> = {
   cm: { label: '移动', shortLabel: 'CM' },
   cu: { label: '联通', shortLabel: 'CU' },
   ct: { label: '电信', shortLabel: 'CT' },
+}
+
+export function resolveRegionBaseline(region: string | null | undefined): number {
+  return REGION_BASELINE[region?.trim().toUpperCase() || ''] || REGION_BASELINE.DEFAULT
+}
+
+export function classifyTrackBlock(
+  t: number,
+  avg: number | null,
+  lossCount: number,
+  total: number,
+  baseline: number,
+): TrackBlock {
+  if (total <= 0) {
+    return {
+      t,
+      status: 'empty',
+      className: 'bg-muted-foreground/5',
+      avg: null,
+      lossCount: 0,
+      total: 0,
+    }
+  }
+  const lossRate = lossCount / total
+  const isRed = lossRate >= 0.1 || (avg != null && avg > 500)
+  const isYellow = !isRed && (lossRate >= 0.02 || (avg != null && avg > baseline))
+  const status: TrackBlock['status'] = isRed ? 'red' : isYellow ? 'yellow' : 'green'
+  const className = isRed ? 'bg-rose-500' : isYellow ? 'bg-amber-500' : 'bg-emerald-500'
+  return { t, status, className, avg, lossCount, total }
 }
 
 export function detectIsp(source: string): IspKey | null {
@@ -371,9 +545,9 @@ export function buildLatencyTracks(
   region: string | null | undefined,
   blockCount = 20,
   blockDurationMs = 180000,
+  now = Date.now(),
 ): LatencyTracks {
-  const now = Date.now()
-  const baseline = REGION_BASELINE[region?.trim().toUpperCase() || ''] || REGION_BASELINE.DEFAULT
+  const baseline = resolveRegionBaseline(region)
 
   // 按 ISP 分类所有数据
   const ispRows: Record<IspKey, TaskQueryResult[]> = { cm: [], cu: [], ct: [] }
@@ -459,6 +633,7 @@ export function buildLatencyTracks(
 }
 
 export function computeLatencyStats(rows: TaskQueryResult[], type: LatencyType): LatencyStats[] {
+  const ipBySeries = seriesIpVersions(rows)
   const stats = seriesNames(rows).map<LatencyStats>(name => {
     const list = rows.filter(r => (r.cron_source || '未知') === name)
     const vals: number[] = []
@@ -468,8 +643,10 @@ export function computeLatencyStats(rows: TaskQueryResult[], type: LatencyType):
     }
 
     const color = latencyColor(name)
+    const ipVersion = ipBySeries.get(name) ?? 'v4'
+    const label = formatLatencySourceLabel(name, ipVersion)
     const lossRate = list.length ? ((list.length - vals.length) / list.length) * 100 : 0
-    if (!vals.length) return { name, color, avg: null, jitter: null, lossRate }
+    if (!vals.length) return { name, label, color, ipVersion, avg: null, jitter: null, lossRate }
 
     const avg = vals.reduce((s, v) => s + v, 0) / vals.length
     const jitter =
@@ -477,16 +654,8 @@ export function computeLatencyStats(rows: TaskQueryResult[], type: LatencyType):
         ? vals.slice(1).reduce((s, v, i) => s + Math.abs(v - vals[i]), 0) / (vals.length - 1)
         : null
 
-    return { name, color, avg, jitter, lossRate }
+    return { name, label, color, ipVersion, avg, jitter, lossRate }
   })
 
-  return stats.sort((a, b) => {
-    const av = a.avg ?? Infinity
-    const bv = b.avg ?? Infinity
-    if (av !== bv) return av - bv
-    const aj = a.jitter ?? Infinity
-    const bj = b.jitter ?? Infinity
-    if (aj !== bj) return aj - bj
-    return a.lossRate - b.lossRate
-  })
+  return stats.sort(compareLatencySeries)
 }
