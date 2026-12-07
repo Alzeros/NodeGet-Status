@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useState, type KeyboardEvent } from 'react'
-import { ArrowDown, ArrowUp } from 'lucide-react'
+import { ArrowDown, ArrowUp, EyeOff, Pencil } from 'lucide-react'
 import { Progress } from './ui/progress'
 import { Flag } from './Flag'
 import { StatusDot } from './StatusDot'
@@ -28,6 +28,9 @@ export interface NodeTableProps {
   /** 抽屉里「查看完整详情」：切到整页 NodeDetail */
   onOpen: (uuid: string) => void
   showSource: boolean
+  /** 管理模式：判断节点是否可编辑以及触发编辑器 */
+  canEdit?: (node: Node) => boolean
+  onEdit?: (node: Node) => void
 }
 
 interface Column {
@@ -86,11 +89,15 @@ interface RowProps {
   selected: boolean
   showSource: boolean
   onSelect: (uuid: string) => void
+  showActionCol: boolean
+  editable: boolean
+  onEdit?: (node: Node) => void
 }
 
 function rowEqual(p: RowProps, n: RowProps) {
   if (p.status !== n.status || p.latencyTracks !== n.latencyTracks || p.counters !== n.counters) return false
   if (p.selected !== n.selected || p.showSource !== n.showSource || p.onSelect !== n.onSelect) return false
+  if (p.showActionCol !== n.showActionCol || p.editable !== n.editable || p.onEdit !== n.onEdit) return false
   const a = p.node, b = n.node
   return a.uuid === b.uuid
     && a.online === b.online
@@ -99,7 +106,7 @@ function rowEqual(p: RowProps, n: RowProps) {
     && a.meta === b.meta
 }
 
-const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters, selected, showSource, onSelect }) {
+const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters, selected, showSource, onSelect, showActionCol, editable, onEdit }) {
   const u = deriveUsage(node)
   const latency = avgLatency(latencyTracks)
   const reasons = status === 'warning' || status === 'risk' ? getStatusReasons(node, counters) : []
@@ -143,6 +150,7 @@ const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters,
       className={cn(
         'cursor-pointer outline-none transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 data-[state=selected]:bg-muted',
         !node.online && 'opacity-60',
+        node.meta?.hidden && 'opacity-75',
       )}
     >
       <td className={cn(TD, COLUMNS[0].className, STICKY)}>
@@ -152,6 +160,12 @@ const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters,
           <span className="truncate text-[13px] font-medium" title={displayName(node)}>
             {displayName(node)}
           </span>
+          {node.meta?.hidden && (
+            <span className="inline-flex items-center gap-0.5 shrink-0 rounded border border-dashed border-border px-1 py-0 text-[10px] text-muted-foreground">
+              <EyeOff className="h-2.5 w-2.5" />
+              隐藏
+            </span>
+          )}
           {reasons.length > 0 && (
             <span className={cn('shrink-0 text-[10px] font-medium', status === 'risk' ? 'text-rose-500' : 'text-amber-500')}>
               {reasons.map(r => r.display).join(' · ')}
@@ -217,6 +231,24 @@ const Row = memo<RowProps>(function Row({ node, latencyTracks, status, counters,
           </span>
         )}
       </td>
+      {showActionCol && (
+        <td className={cn(TD, 'w-11 text-right')}>
+          {editable && onEdit && (
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation()
+                onEdit(node)
+              }}
+              title="编辑元数据"
+              aria-label={`编辑 ${displayName(node)} 的元数据`}
+              className="inline-flex items-center justify-center rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-primary transition-colors"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </td>
+      )}
     </tr>
   )
 }, rowEqual)
@@ -235,6 +267,8 @@ export function NodeTable({
   onSort,
   onOpen,
   showSource,
+  canEdit,
+  onEdit,
 }: NodeTableProps) {
   const [inspect, setInspect] = useState<string | null>(null)
   const inspected = inspect ? nodes.find(n => n.uuid === inspect) ?? null : null
@@ -244,6 +278,7 @@ export function NodeTable({
   }, [inspect, inspected])
   const closeDrawer = useCallback(() => setInspect(null), [])
 
+  const showActionCol = Boolean(onEdit)
   const { pinned, rest } = pinAbnormal(nodes, n => statuses.get(n.uuid))
   const DirIcon = sortDir === 'asc' ? ArrowUp : ArrowDown
 
@@ -257,6 +292,9 @@ export function NodeTable({
       selected={n.uuid === inspect}
       showSource={showSource}
       onSelect={setInspect}
+      showActionCol={showActionCol}
+      editable={Boolean(onEdit && (!canEdit || canEdit(n)))}
+      onEdit={onEdit}
     />
   )
 
@@ -292,13 +330,18 @@ export function NodeTable({
                     </th>
                   )
                 })}
+                {showActionCol && (
+                  <th scope="col" className={cn(TH, 'w-11 text-right')}>
+                    操作
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody className="[&>tr:last-child>td]:border-0">
               {pinned.map(renderRow)}
               {pinned.length > 0 && rest.length > 0 && (
                 <tr aria-hidden="true">
-                  <td colSpan={COLUMNS.length} className="h-[3px] p-0 bg-amber-500/30" />
+                  <td colSpan={COLUMNS.length + (showActionCol ? 1 : 0)} className="h-[3px] p-0 bg-amber-500/30" />
                 </tr>
               )}
               {rest.map(renderRow)}
@@ -317,6 +360,15 @@ export function NodeTable({
           showSource={showSource}
           onClose={closeDrawer}
           onOpenFull={() => onOpen(inspected.uuid)}
+          onEdit={
+            onEdit && (!canEdit || canEdit(inspected))
+              ? () => {
+                  const target = inspected
+                  closeDrawer()
+                  onEdit(target)
+                }
+              : undefined
+          }
         />
       )}
     </>

@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Clock, Info, type LucideIcon } from 'lucide-react'
+import { ArrowDown, ArrowUp, Clock, EyeOff, Info, Pencil, type LucideIcon } from 'lucide-react'
 import { Badge } from './ui/badge'
 import { Card } from './ui/card'
 import { Progress } from './ui/progress'
@@ -22,12 +22,14 @@ export interface NodeCardProps {
   latencyTracks?: LatencyTracks
   status?: NodeStatusCategory
   counters?: AbnormalCounters
+  onEdit?: (node: Node) => void
 }
 
 function nodeCardEqual(prev: NodeCardProps, next: NodeCardProps) {
   if (prev.status !== next.status) return false
   if (prev.latencyTracks !== next.latencyTracks) return false
   if (prev.counters !== next.counters) return false
+  if (prev.onEdit !== next.onEdit) return false
   const pn = prev.node, nn = next.node
   return pn.uuid === nn.uuid
     && pn.online === nn.online
@@ -36,7 +38,7 @@ function nodeCardEqual(prev: NodeCardProps, next: NodeCardProps) {
     && pn.meta === nn.meta
 }
 
-export const NodeCard = memo<NodeCardProps>(function NodeCard({ node, latencyTracks, status, counters }: NodeCardProps) {
+export const NodeCard = memo<NodeCardProps>(function NodeCard({ node, latencyTracks, status, counters, onEdit }: NodeCardProps) {
   // --- 动态变量占位符 ---
   const hostname = displayName(node)
   const osInfo = osLabel(node)
@@ -150,6 +152,7 @@ export const NodeCard = memo<NodeCardProps>(function NodeCard({ node, latencyTra
         className={cn(
           'p-4 flex flex-col gap-3',
           !isOnline && 'opacity-60',
+          node.meta?.hidden && 'border-dashed opacity-75',
         )}
       >
         {/* Header */}
@@ -159,6 +162,12 @@ export const NodeCard = memo<NodeCardProps>(function NodeCard({ node, latencyTra
           <span className="font-semibold flex-1 min-w-0 truncate" title={hostname}>
             {hostname}
           </span>
+          {node.meta?.hidden && (
+            <Badge variant="outline" className="text-[10px] font-medium px-1.5 py-0 gap-1 shrink-0 text-muted-foreground border-dashed">
+              <EyeOff className="h-2.5 w-2.5" />
+              已隐藏
+            </Badge>
+          )}
           {reasonBadges.length > 0 && (
             <div className="flex flex-wrap gap-1 shrink-0">
               {reasonBadges.map(r => {
@@ -174,6 +183,21 @@ export const NodeCard = memo<NodeCardProps>(function NodeCard({ node, latencyTra
             </div>
           )}
           <Flag code={flagCode} className="shrink-0" />
+          {onEdit && (
+            <button
+              type="button"
+              onClick={e => {
+                e.preventDefault()
+                e.stopPropagation()
+                onEdit(node)
+              }}
+              title="编辑元数据"
+              aria-label={`编辑 ${hostname} 的元数据`}
+              className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-primary transition-colors"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
 
         {/* System Info */}

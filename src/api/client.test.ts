@@ -1,5 +1,5 @@
 import { afterEach, describe, test, expect, vi } from 'vitest'
-import { RpcClient } from './client'
+import { RpcClient, RpcError } from './client'
 
 // 可控的 WebSocket 替身：何时握手成功、何时断开、回什么，都由测试决定
 class FakeWebSocket {
@@ -34,6 +34,11 @@ class FakeWebSocket {
     const { id } = JSON.parse(this.sent[this.sent.length - 1])
     this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id, result }) })
   }
+
+  replyLastError(code: number, message: string) {
+    const { id } = JSON.parse(this.sent[this.sent.length - 1])
+    this.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }) })
+  }
 }
 
 afterEach(() => {
@@ -64,6 +69,53 @@ describe('RpcClient', () => {
     await vi.advanceTimersByTimeAsync(0)
     FakeWebSocket.instances[1].replyLast({ uuids: ['a'] })
     await expect(call).resolves.toEqual({ uuids: ['a'] })
+    client.close()
+  })
+
+  test('RPC 返回错误时抛出带错误码的 RpcError', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const client = new RpcClient('wss://backend.example', 'ro-token', 'test')
+    FakeWebSocket.instances[0].accept()
+
+    const call = client.call('kv_set_value', { namespace: 'ns', key: 'metadata_name', value: 'x' })
+    await Promise.resolve()
+    FakeWebSocket.instances[0].replyLastError(102, 'Permission denied: Invalid credentials')
+
+    await expect(call).rejects.toMatchObject({
+      name: 'RpcError',
+      code: 102,
+      message: 'Permission denied: Invalid credentials',
+    })
+    await call.catch(err => {
+      expect(err).toBeInstanceOf(RpcError)
+    })
+    client.close()
+  })
+
+  test('单次调用传入 tokenOverride 仅覆盖本次请求，不污染默认 token', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const client = new RpcClient('wss://backend.example', 'ro-token', 'test')
+    FakeWebSocket.instances[0].accept()
+
+    const p1 = client.call('kv_set_value', { namespace: 'ns', key: 'metadata_name', value: 'x' }, 10000, 'rw-token')
+    await Promise.resolve()
+    const sent1 = JSON.parse(FakeWebSocket.instances[0].sent[0])
+    expect(sent1.params.token).toBe('rw-token')
+    FakeWebSocket.instances[0].replyLast({ success: true })
+    await expect(p1).resolves.toEqual({ success: true })
+
+    const p2 = client.call('kv_get_value', { namespace: 'ns', key: 'metadata_name' })
+    await Promise.resolve()
+    const sent2 = JSON.parse(FakeWebSocket.instances[0].sent[1])
+    expect(sent2.params.token).toBe('ro-token')
+    FakeWebSocket.instances[0].replyLast('x')
+    await expect(p2).resolves.toBe('x')
     client.close()
   })
 })

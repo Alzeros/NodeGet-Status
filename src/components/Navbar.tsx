@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
+import { Lock, ShieldCheck } from 'lucide-react'
 import { ViewToggle } from './ViewToggle'
 import { ThemeToggle } from './ThemeToggle'
 import { StyleMenu } from './StyleMenu'
+import { Button } from './ui/button'
 import type { View } from '../types'
 
 interface Props {
@@ -9,10 +11,21 @@ interface Props {
   logo?: string
   view: View
   onView: (v: View) => void
+  adminUnlocked?: boolean
+  onAdminStatusClick?: () => void
+  onAdminLock?: () => void
 }
 
 /** 导航栏只留站点级的东西：视图、样式、主题。搜索和排序只有节点页用得上，在那页的顶栏里 */
-export function Navbar({ siteName, logo, view, onView }: Props) {
+export function Navbar({
+  siteName,
+  logo,
+  view,
+  onView,
+  adminUnlocked,
+  onAdminStatusClick,
+  onAdminLock,
+}: Props) {
   const [stuck, setStuck] = useState(false)
   const headerRef = useRef<HTMLElement>(null)
 
@@ -44,6 +57,32 @@ export function Navbar({ siteName, logo, view, onView }: Props) {
           <span className="font-semibold tracking-wide truncate">{siteName}</span>
         </a>
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+          {adminUnlocked && (
+            <div className="inline-flex items-center gap-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onAdminStatusClick}
+                title="管理模式已解锁（点击查看权限或更换 Token）"
+                className="gap-1.5 border-emerald-500/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">管理模式</span>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                onClick={onAdminLock}
+                title="锁定并清除管理员 Token"
+                aria-label="锁定管理模式"
+                className="text-muted-foreground hover:text-destructive"
+              >
+                <Lock className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          )}
           <ViewToggle value={view} onChange={onView} />
           <StyleMenu />
           <ThemeToggle />

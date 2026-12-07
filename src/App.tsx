@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ChevronDown, Loader2, Server, SlidersHorizontal } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, CheckCircle2, ChevronDown, Eye, EyeOff, Loader2, Server, SlidersHorizontal } from 'lucide-react'
 import { Alert, AlertDescription, AlertTitle } from './components/ui/alert'
 import { useConfig } from './hooks/useConfig'
 import { useNodes } from './hooks/useNodes'
+import { useAdminAuth } from './hooks/useAdminAuth'
 import { Background } from './components/Background'
 import { Navbar } from './components/Navbar'
 import { Footer } from './components/Footer'
@@ -17,6 +18,8 @@ import { StatsView } from './components/StatsView'
 import { NodeCardSkeletonGrid } from './components/NodeCardSkeleton'
 import { TagFilter } from './components/TagFilter'
 import { RegionFilter } from './components/RegionFilter'
+import { AdminUnlockModal } from './components/AdminUnlockModal'
+import { NodeMetaEditor } from './components/NodeMetaEditor'
 import { cn, getStatusColor } from './utils/cn'
 
 const WorldMap = lazy(() =>
@@ -29,7 +32,7 @@ import { remainingDays } from './utils/cost'
 import { computeGlobalStats } from './utils/globalStats'
 import { SORT_NATURAL_DIR } from './utils/tableSort'
 import { isEnabledView } from './components/ViewToggle'
-import type { NodeLayout, Sort, SortDir, View } from './types'
+import type { Node, NodeLayout, Sort, SortDir, View } from './types'
 import type { NodeStatusCategory } from './utils/stableStatus'
 
 const DEFAULT_LOGO = `${import.meta.env.BASE_URL}logo.png`
@@ -78,7 +81,8 @@ const SEVERITY: Record<NodeStatusCategory, number> = { normal: 0, offline: 1, wa
 
 export function App() {
   const { config, error: configError } = useConfig()
-  const { nodes, errors, loading, pool, latencyTracks, metaHydrated } = useNodes(config)
+  const { nodes, errors, loading, pool, latencyTracks, metaHydrated, refreshNodeMeta } = useNodes(config)
+  const admin = useAdminAuth(pool)
   const { counters: stableCounters, statuses: stableStatuses } = useStableStatus(nodes)
   const bandwidthHistoryRef = useRef<number[]>([])
   const trafficHistoryRef = useRef<number[]>([])
@@ -121,8 +125,54 @@ export function App() {
   const [statusExpanded, setStatusExpanded] = useState(true)
   // 移动端筛选面板默认收起：地区 chip 常有 10+ 个，展开会把节点卡挤出首屏
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false)
+  const [showHidden, setShowHidden] = useState(true)
+  const [unlockModal, setUnlockModal] = useState<{ open: boolean; source?: string; hint?: string | null }>({ open: false })
+  const [editingUuid, setEditingUuid] = useState<string | null>(null)
+  const [toast, setToast] = useState<string | null>(null)
   // 地图是满幅视图：不占左侧筛选栏，筛选改用顶部折叠面板
   const fullBleed = view === 'map'
+
+  // 解锁进入管理模式时默认开启「含隐藏」，方便编辑新机或找回隐藏节点
+  const prevUnlockedRef = useRef(false)
+  useEffect(() => {
+    if (admin.unlocked && !prevUnlockedRef.current) setShowHidden(true)
+    prevUnlockedRef.current = admin.unlocked
+  }, [admin.unlocked])
+
+  // 全局快捷键 Ctrl/Cmd + Shift + M 唤出管理员解锁弹窗（输入态不拦截）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.key.toLowerCase() !== 'm') return
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      e.preventDefault()
+      setUnlockModal({ open: true })
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [])
+
+  useEffect(() => {
+    if (!toast) return
+    const t = setTimeout(() => setToast(null), 3500)
+    return () => clearTimeout(t)
+  }, [toast])
+
+  const includeHidden = admin.unlocked && showHidden
+
+  const hiddenCount = useMemo(() => {
+    let n = 0
+    for (const item of nodes.values()) if (item.meta?.hidden) n++
+    return n
+  }, [nodes])
 
   useEffect(() => {
     localStorage.setItem(VIEW_KEY, view)
@@ -163,7 +213,15 @@ export function App() {
   const allTags = useMemo(() => {
     const set = new Set<string>()
     for (const n of nodes.values()) {
-      if (n.meta?.hidden) continue
+      if (!includeHidden && n.meta?.hidden) continue
+      for (const t of n.meta?.tags ?? []) set.add(t)
+    }
+    return [...set].sort()
+  }, [nodes, includeHidden])
+
+  const editorAllTags = useMemo(() => {
+    const set = new Set<string>()
+    for (const n of nodes.values()) {
       for (const t of n.meta?.tags ?? []) set.add(t)
     }
     return [...set].sort()
@@ -173,7 +231,7 @@ export function App() {
     const map = new Map<string, number>()
     let total = 0
     for (const n of nodes.values()) {
-      if (n.meta?.hidden) continue
+      if (!includeHidden && n.meta?.hidden) continue
       total++
       const code = n.meta?.region?.trim().toUpperCase()
       if (!code || !/^[A-Z]{2}$/.test(code)) continue
@@ -183,7 +241,7 @@ export function App() {
       .map(([code, count]) => ({ code, count }))
       .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
     return { list, total }
-  }, [nodes])
+  }, [nodes, includeHidden])
 
   useEffect(() => {
     if (activeTag && !allTags.includes(activeTag)) setActiveTag(null)
@@ -197,7 +255,7 @@ export function App() {
   const activeQuery = view === 'nodes' ? query.trim().toLowerCase() : ''
 
   const list = useMemo(() => {
-    let arr = [...nodes.values()].filter(n => !n.meta?.hidden)
+    let arr = [...nodes.values()].filter(n => includeHidden || !n.meta?.hidden)
     if (activeTag) arr = arr.filter(n => n.meta?.tags?.includes(activeTag))
     if (activeRegion) {
       arr = arr.filter(n => n.meta?.region?.trim().toUpperCase() === activeRegion)
@@ -278,10 +336,13 @@ export function App() {
 
       return cmp || displayName(a).localeCompare(displayName(b))
     })
-  }, [nodes, activeQuery, activeTag, activeRegion, activeStatus, sort, sortDir, regions, stableStatuses, latencyTracks])
+  }, [nodes, includeHidden, activeQuery, activeTag, activeRegion, activeStatus, sort, sortDir, regions, stableStatuses, latencyTracks])
+
+  // 大盘视图（分析/地图）严格保持仅统计公开节点，解锁前后统计口径不跳变
+  const publicList = useMemo(() => list.filter(n => !n.meta?.hidden), [list])
 
   const filteredStatusCounts = useMemo(() => {
-    let arr = [...nodes.values()].filter(n => !n.meta?.hidden)
+    let arr = [...nodes.values()].filter(n => includeHidden || !n.meta?.hidden)
     if (activeTag) arr = arr.filter(n => n.meta?.tags?.includes(activeTag))
     if (activeRegion) {
       arr = arr.filter(n => n.meta?.region?.trim().toUpperCase() === activeRegion)
@@ -303,9 +364,24 @@ export function App() {
       counts[cat]++
     }
     return counts
-  }, [nodes, activeTag, activeRegion, activeQuery, stableStatuses])
+  }, [nodes, includeHidden, activeTag, activeRegion, activeQuery, stableStatuses])
 
   const selectedNode = selected ? nodes.get(selected) || null : null
+  const editingNode = editingUuid ? nodes.get(editingUuid) || null : null
+  const allNodesList = useMemo(() => [...nodes.values()], [nodes])
+  const siteSources = useMemo(
+    () => (config?.site_tokens ?? []).map(t => t.name),
+    [config],
+  )
+  const openEditor = useCallback((node: Node) => setEditingUuid(node.uuid), [])
+  const canEditNode = useCallback((node: Node) => Boolean(admin.getSession(node.source)), [admin.getSession])
+  const handleMetaSaved = useCallback(
+    async (source: string, uuid: string, summary?: string) => {
+      await refreshNodeMeta(source, uuid)
+      if (summary) setToast(summary)
+    },
+    [refreshNodeMeta],
+  )
   const onSort = (v: Sort, d: SortDir) => {
     setSort(v)
     setSortDir(d)
@@ -341,12 +417,13 @@ export function App() {
 
   const logo = config.user_preferences.site_logo || DEFAULT_LOGO
   const hasErrors = errors.length > 0
-  const hasNodes = globalStats.totalCount > 0
+  const hasNodes = globalStats.totalCount > 0 || (includeHidden && nodes.size > 0)
   // uuid 列表已到但元数据未到：此时节点名只能显示 uuid 前 8 位，
   // 先用骨架屏顶住，避免"哈希 → 真实名"的闪烁。
   const hydrating = hasNodes && !metaHydrated
   const hasResults = list.length > 0
-  const noResults = hasNodes && !hasResults && !hydrating
+  const hasPublicResults = publicList.length > 0
+  const noResults = hasNodes && !hydrating && (view === 'nodes' ? !hasResults : !hasPublicResults)
   const showInitialLoading = !hasNodes && loading && !hasErrors
   const showNoNodes = !hasNodes && (!loading || hasErrors)
   // 移动端折叠面板收起时，用角标提示当前生效的筛选条数
@@ -373,6 +450,9 @@ export function App() {
         logo={logo}
         view={view}
         onView={changeView}
+        adminUnlocked={admin.unlocked}
+        onAdminStatusClick={() => setUnlockModal({ open: true })}
+        onAdminLock={() => admin.lock()}
       />
 
       <main className="flex-1 w-full max-w-[1600px] mx-auto px-6 sm:px-8 lg:px-12 xl:px-16 py-6 sm:py-8">
@@ -650,6 +730,22 @@ export function App() {
                     <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                       <Search value={query} onChange={setQuery} className="w-full sm:w-64 md:w-64" />
                       <SortMenu value={sort} dir={sortDir} onChange={onSort} align="left" />
+                      {admin.unlocked && hiddenCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowHidden(v => !v)}
+                          className={cn(
+                            'inline-flex items-center gap-1.5 h-9 px-2.5 rounded-md border text-xs transition-colors',
+                            showHidden
+                              ? 'border-primary/40 bg-primary/10 text-primary font-medium'
+                              : 'border-input bg-background text-muted-foreground hover:bg-accent hover:text-foreground',
+                          )}
+                          title={showHidden ? '点击仅看公开节点' : '点击同时显示隐藏节点'}
+                        >
+                          {showHidden ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                          <span>含隐藏 ({hiddenCount})</span>
+                        </button>
+                      )}
                       <span className="ml-auto text-xs text-muted-foreground tabular-nums">
                         {isFiltered ? `显示 ${list.length} / ${regions.total} 台` : `共 ${list.length} 台`}
                       </span>
@@ -660,7 +756,14 @@ export function App() {
                     ) : layout === 'cards' ? (
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                         {list.map(n => (
-                          <NodeCard key={n.uuid} node={n} latencyTracks={latencyTracks.get(n.uuid)} status={stableStatuses.get(n.uuid)} counters={stableCounters.get(n.uuid)} />
+                          <NodeCard
+                            key={n.uuid}
+                            node={n}
+                            latencyTracks={latencyTracks.get(n.uuid)}
+                            status={stableStatuses.get(n.uuid)}
+                            counters={stableCounters.get(n.uuid)}
+                            onEdit={admin.getSession(n.source) ? openEditor : undefined}
+                          />
                         ))}
                       </div>
                     ) : (
@@ -674,18 +777,20 @@ export function App() {
                         onSort={onSort}
                         onOpen={setSelected}
                         showSource={(config.site_tokens?.length ?? 0) > 1}
+                        canEdit={admin.unlocked ? canEditNode : undefined}
+                        onEdit={admin.unlocked ? openEditor : undefined}
                       />
                     )}
                   </div>
                 )}
-                {hasResults && !hydrating && view === 'stats' && (
+                {hasPublicResults && !hydrating && view === 'stats' && (
                   <StatsView
-                    nodes={list}
+                    nodes={publicList}
                     statuses={stableStatuses}
                     showSource={(config.site_tokens?.length ?? 0) > 1}
                   />
                 )}
-                {hasResults && !hydrating && view === 'map' && (
+                {hasPublicResults && !hydrating && view === 'map' && (
                   <Suspense
                     fallback={
                       <div className="py-24 flex items-center justify-center text-sm text-muted-foreground">
@@ -694,7 +799,7 @@ export function App() {
                     }
                   >
                     <WorldMap
-                      nodes={list}
+                      nodes={publicList}
                       statuses={stableStatuses}
                       onPickRegion={code => {
                         setActiveRegion(code)
@@ -732,13 +837,62 @@ export function App() {
                 pool={pool}
                 status={stableStatuses.get(selectedNode.uuid)}
                 counters={stableCounters.get(selectedNode.uuid)}
+                onEdit={admin.getSession(selectedNode.source) ? () => openEditor(selectedNode) : undefined}
+                suspended={Boolean(editingNode) || unlockModal.open}
               />
             )}
           </div>
         </div>
       </main>
 
-      <Footer text={config.user_preferences.footer} repo={config.repository} dist_page={config.dist_page}/>
+      <Footer
+        text={config.user_preferences.footer}
+        repo={config.repository}
+        dist_page={config.dist_page}
+        adminUnlocked={admin.unlocked}
+        onAdminClick={() => setUnlockModal({ open: true })}
+      />
+
+      {editingNode && (
+        <NodeMetaEditor
+          key={editingNode.uuid}
+          node={editingNode}
+          allNodes={allNodesList}
+          allTags={editorAllTags}
+          pool={pool}
+          session={admin.getSession(editingNode.source)}
+          suspended={unlockModal.open}
+          onNeedUnlock={(source, hint) => setUnlockModal({ open: true, source, hint })}
+          onInvalidateSession={(source, reason) => admin.invalidate(source, reason)}
+          onSaved={handleMetaSaved}
+          onClose={() => setEditingUuid(null)}
+        />
+      )}
+
+      {unlockModal.open && (
+        <AdminUnlockModal
+          sources={siteSources}
+          sessions={admin.sessions}
+          initialSource={unlockModal.source}
+          hint={unlockModal.hint ?? admin.notice}
+          onUnlock={admin.unlock}
+          onLock={admin.lock}
+          onClose={() => {
+            setUnlockModal({ open: false })
+            admin.clearNotice()
+          }}
+        />
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-[70] flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-card/95 backdrop-blur-md px-3.5 py-2.5 text-xs font-medium text-foreground shadow-lg animate-in fade-in slide-in-from-bottom-2 duration-200"
+        >
+          <CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" />
+          <span>{toast}</span>
+        </div>
+      )}
     </div>
   )
 }

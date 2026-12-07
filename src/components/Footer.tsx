@@ -1,9 +1,21 @@
 import { useEffect, useState } from 'react'
 import { parseGitRepo } from "../utils/git"
-import { ExternalLink, HardDriveDownload, FolderSync } from 'lucide-react'
+import { HardDriveDownload, FolderSync, Lock, Unlock } from 'lucide-react'
 
 
-export function Footer({ text, repo, dist_page }: { text?: string, repo?: string, dist_page?: string }) {
+export function Footer({
+  text,
+  repo,
+  dist_page,
+  adminUnlocked,
+  onAdminClick,
+}: {
+  text?: string
+  repo?: string
+  dist_page?: string
+  adminUnlocked?: boolean
+  onAdminClick?: () => void
+}) {
   const [latest, setLatest] = useState<string | null>(null)
 
   const git = parseGitRepo(repo)
@@ -36,6 +48,21 @@ export function Footer({ text, repo, dist_page }: { text?: string, repo?: string
               升级到 v{latest}
             </a>
           </>
+        )}
+        {onAdminClick && (
+          <button
+            type="button"
+            onClick={onAdminClick}
+            aria-label={adminUnlocked ? '管理模式设置' : '管理员解锁'}
+            title={adminUnlocked ? '管理员模式已解锁（点击查看或锁定）' : '管理员解锁 (Ctrl/⌘+Shift+M)'}
+            className={
+              adminUnlocked
+                ? 'ml-1 p-1 rounded text-emerald-500 hover:bg-accent transition-colors'
+                : 'ml-1 p-1 rounded text-muted-foreground/45 hover:text-foreground hover:bg-accent transition-colors'
+            }
+          >
+            {adminUnlocked ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+          </button>
         )}
       </div>
     </footer>

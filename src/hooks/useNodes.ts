@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import { BackendPool } from '../api/pool'
 import { dynamicSummaryMulti, kvGetMulti, listAgentUuids, staticDataMulti, taskQuery } from '../api/methods'
@@ -8,7 +8,8 @@ import { mergeLatencyRows, nextFetchWindow } from '../utils/latencyBuffer'
 import type { LatencyBuffer } from '../utils/latencyBuffer'
 import { billedTraffic } from '../utils/derive'
 import { isOnline } from '../utils/status'
-import { clampResetDay, currentCycleId } from '../utils/trafficCycle'
+import { currentCycleId } from '../utils/trafficCycle'
+import { EDITABLE_META_KEYS, parseMeta } from '../utils/metaEditor'
 import { createDailyHistoryRefresh, createDailyTrafficReceiver, parseDailyHistory, parseDailyWindow, previewDailyTraffic } from '../utils/dailyTrafficState'
 import type { DailyTrafficDay, DynamicSummary, HistorySample, MonthlyTraffic, Node, NodeMeta, SiteConfig } from '../types'
 
@@ -44,23 +45,7 @@ const DYNAMIC_FIELDS = [
   'tcp_connections',
   'udp_connections',
 ]
-const META_KEYS = [
-  'metadata_name',
-  'metadata_region',
-  'metadata_tags',
-  'metadata_hidden',
-  'metadata_virtualization',
-  'metadata_latitude',
-  'metadata_longitude',
-  'metadata_order',
-  'metadata_price',
-  'metadata_price_unit',
-  'metadata_price_cycle',
-  'metadata_expire_time',
-  'metadata_traffic_limit',
-  'metadata_traffic_reset_day',
-  'metadata_traffic_billing_mode',
-]
+const META_KEYS = EDITABLE_META_KEYS
 const DYN_INTERVAL_MS = 2000
 const LATENCY_INTERVAL_MS = 30_000
 const LATENCY_QUERY_TIMEOUT = 10_000
@@ -222,68 +207,6 @@ function previewMonthlyTraffic(record: MonthlyTraffic, row: DynamicSummary | nul
   }
 }
 
-function parseTrafficLimit(raw: unknown) {
-  if (raw == null || raw === '') return undefined
-  if (typeof raw === 'number') return Number.isFinite(raw) && raw > 0 ? raw : undefined
-
-  const value = String(raw).trim()
-  const match = value.match(/^(\d+(?:\.\d+)?)\s*([kmgtp]?i?b?|[kmgtp])?$/i)
-  if (!match) return undefined
-
-  const num = Number(match[1])
-  if (!Number.isFinite(num) || num <= 0) return undefined
-
-  const unit = (match[2] || 'b').toLowerCase()
-  const powers: Record<string, number> = {
-    b: 0,
-    k: 1,
-    kb: 1,
-    kib: 1,
-    m: 2,
-    mb: 2,
-    mib: 2,
-    g: 3,
-    gb: 3,
-    gib: 3,
-    t: 4,
-    tb: 4,
-    tib: 4,
-    p: 5,
-    pb: 5,
-    pib: 5,
-  }
-  const power = powers[unit]
-  return power == null ? undefined : num * 1024 ** power
-}
-
-function parseMeta(raw: Record<string, unknown>): NodeMeta {
-  const lat = Number(raw.metadata_latitude)
-  const lng = Number(raw.metadata_longitude)
-  const order = Number(raw.metadata_order)
-  const price = Number(raw.metadata_price)
-  const cycle = Number(raw.metadata_price_cycle)
-  const trafficLimit = parseTrafficLimit(raw.metadata_traffic_limit) ?? (500 * 1024 ** 3)
-  // 单向计费开关：主控 metadata 填 "max" 生效，其余一律双向
-  const billingRaw = String(raw.metadata_traffic_billing_mode ?? '').trim().toLowerCase()
-  return {
-    name: raw.metadata_name ? String(raw.metadata_name) : '',
-    region: raw.metadata_region ? String(raw.metadata_region) : '',
-    tags: Array.isArray(raw.metadata_tags) ? raw.metadata_tags.filter(Boolean) : [],
-    hidden: Boolean(raw.metadata_hidden),
-    virtualization: raw.metadata_virtualization ? String(raw.metadata_virtualization) : '',
-    lat: Number.isFinite(lat) ? lat : null,
-    lng: Number.isFinite(lng) ? lng : null,
-    order: Number.isFinite(order) ? order : 0,
-    price: Number.isFinite(price) ? price : 0,
-    priceUnit: raw.metadata_price_unit ? String(raw.metadata_price_unit) : '$',
-    priceCycle: Number.isFinite(cycle) && cycle > 0 ? cycle : 30,
-    expireTime: raw.metadata_expire_time ? String(raw.metadata_expire_time) : '',
-    trafficLimit,
-    trafficResetDay: clampResetDay(Number(raw.metadata_traffic_reset_day)),
-    trafficBillingMode: billingRaw === 'max' ? 'max' : 'dual',
-  }
-}
-
 function sampleFrom(row: DynamicSummary): HistorySample {
   const memTotal = row.total_memory || 0
   const diskTotal = row.total_space || 0
@@ -319,6 +242,8 @@ export function useNodes(config: SiteConfig | null) {
 
   const agentsRef = useRef(agents)
   useEffect(() => { agentsRef.current = agents }, [agents])
+  const poolRef = useRef<BackendPool | null>(null)
+  useEffect(() => { poolRef.current = pool }, [pool])
 
   useEffect(() => {
     setErrors([])
@@ -674,5 +599,54 @@ export function useNodes(config: SiteConfig | null) {
     return out
   }, [agents, live, history, monthlyTraffic, dailyTraffic, calendarMonthTraffic, dailyHistory, tick])
 
-  return { nodes, errors, loading, pool, latencyTracks, metaHydrated }
+  /** 编辑器保存后单点刷新目标节点的 15 项业务 metadata，并在重置日变更时同步重刷周期流量 */
+  const refreshNodeMeta = useCallback(async (source: string, uuid: string) => {
+    const activePool = poolRef.current
+    const entry = activePool?.entries.find(e => e.name === source)
+    if (!entry) return
+
+    let rows: { namespace: string; key: string; value: unknown }[] = []
+    try {
+      rows = (await kvGetMulti(entry.client, META_KEYS.map(key => ({ namespace: uuid, key })))) ?? []
+    } catch {
+      const fallback = await Promise.allSettled(
+        META_KEYS.map(key => kvGetMulti(entry.client, [{ namespace: uuid, key }])),
+      )
+      for (const r of fallback) {
+        if (r.status === 'fulfilled' && r.value) rows.push(...r.value)
+      }
+    }
+
+    const bucket: Record<string, unknown> = {}
+    for (const row of rows) {
+      if (!row || row.value == null) continue
+      bucket[row.key] = row.value
+    }
+    const prevResetDay = agentsRef.current.get(uuid)?.meta?.trafficResetDay ?? 1
+    const nextMeta = parseMeta(bucket)
+
+    setAgents(prev => {
+      const cur = prev.get(uuid) ?? blankAgent(uuid, source)
+      const next = new Map(prev)
+      next.set(uuid, { ...cur, meta: nextMeta })
+      return next
+    })
+
+    if (nextMeta.trafficResetDay !== prevResetDay) {
+      const cycleId = currentCycleId(nextMeta.trafficResetDay, new Date())
+      const mapKey = monthlyTrafficMapKey(source, uuid)
+      try {
+        const res = await kvGetMulti(entry.client, [{ namespace: uuid, key: trafficCycleKvKey(cycleId) }])
+        const record = res?.[0] ? parseMonthlyTrafficRecord(res[0].value, cycleId) : null
+        setMonthlyTraffic(prev => {
+          const next = new Map(prev)
+          if (record) next.set(mapKey, toMonthlyTraffic(record))
+          else next.delete(mapKey)
+          return next
+        })
+      } catch { /* 下一次 2 秒动态轮询会自动补拉 */ }
+    }
+  }, [])
+
+  return { nodes, errors, loading, pool, latencyTracks, metaHydrated, refreshNodeMeta }
 }

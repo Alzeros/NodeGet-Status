@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, ChevronDown, ChevronUp } from 'lucide-react'
+import { ArrowRight, ChevronDown, ChevronUp, EyeOff, Pencil } from 'lucide-react'
 import {
   Area,
   AreaChart,
@@ -49,9 +49,13 @@ interface Props {
   /** 传入时在头部显示异常原因徽章（如「CPU 高负载」） */
   status?: NodeStatusCategory
   counters?: AbnormalCounters
+  /** 管理模式下打开 metadata 编辑器 */
+  onEdit?: () => void
+  /** 顶层编辑器或弹窗打开时暂停 Esc 返回 */
+  suspended?: boolean
 }
 
-export function NodeDetail({ node, onClose, showSource, pool, status, counters }: Props) {
+export function NodeDetail({ node, onClose, showSource, pool, status, counters, onEdit, suspended = false }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const headerRef = useRef<HTMLDivElement>(null)
   const [stuck, setStuck] = useState(false)
@@ -61,7 +65,7 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters }
   const [smoothCurve, setSmoothCurve] = useState(true)
 
   useEffect(() => {
-    if (!node) return
+    if (!node || suspended) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
     }
@@ -69,7 +73,7 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters }
     return () => {
       document.removeEventListener('keydown', onKey)
     }
-  }, [node, onClose])
+  }, [node, onClose, suspended])
 
   useEffect(() => {
     setStuck(false)
@@ -145,6 +149,12 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters }
           <DistroLogo node={node} className="w-5 h-5 shrink-0 object-contain" />
           <span className="font-semibold truncate min-w-0">{displayName(node)}</span>
           <Flag code={node.meta?.region} className="shrink-0" />
+          {node.meta?.hidden && (
+            <Badge variant="outline" className="text-[10px] font-medium px-1.5 py-0 gap-1 shrink-0 text-muted-foreground border-dashed">
+              <EyeOff className="h-2.5 w-2.5" />
+              已隐藏
+            </Badge>
+          )}
           {reasonBadges.length > 0 && (
             <div className="flex flex-wrap gap-1 shrink-0">
               {reasonBadges.map(r => {
@@ -162,7 +172,7 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters }
           <span className="hidden md:inline truncate text-xs font-mono text-muted-foreground">
             {node.uuid}
           </span>
-          <div className="ml-auto flex flex-wrap gap-1.5 shrink-0">
+          <div className="ml-auto flex flex-wrap items-center gap-1.5 shrink-0">
             {node.meta?.region && <Badge variant="secondary">{node.meta.region}</Badge>}
             {showSource && (
               <Badge variant="secondary" className="hidden sm:inline-flex">
@@ -175,6 +185,18 @@ export function NodeDetail({ node, onClose, showSource, pool, status, counters }
                 {t}
               </Badge>
             ))}
+            {onEdit && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onEdit}
+                className="h-7 px-2.5 text-xs gap-1"
+              >
+                <Pencil className="h-3 w-3" />
+                编辑元数据
+              </Button>
+            )}
           </div>
         </div>
       </div>

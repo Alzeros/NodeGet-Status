@@ -221,6 +221,20 @@ export type Sort =
 
 export type LatencyType = 'ping' | 'tcp_ping'
 
+export interface TokenLimitRule {
+  scopes?: string[]
+  permissions?: Array<Record<string, unknown>>
+}
+
+export interface TokenInfo {
+  version?: number
+  token_key?: string
+  timestamp_from?: number | null
+  timestamp_to?: number | null
+  token_limit?: TokenLimitRule[]
+  username?: string
+}
+
 export interface Usage {
   cpu?: number
   mem?: number

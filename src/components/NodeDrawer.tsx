@@ -1,6 +1,6 @@
 import { useEffect, useMemo, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowDown, ArrowRight, ArrowUp, Info, X } from 'lucide-react'
+import { ArrowDown, ArrowRight, ArrowUp, EyeOff, Info, Pencil, X } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { Badge } from './ui/badge'
 import { Progress } from './ui/progress'
@@ -27,6 +27,8 @@ export interface NodeDrawerProps {
   onClose: () => void
   /** 跳转整页详情：Ping/TCP 明细、系统信息、费用等长尾内容都在那边 */
   onOpenFull: () => void
+  /** 管理模式下打开 metadata 编辑器 */
+  onEdit?: () => void
 }
 
 const ISP_ORDER: IspKey[] = ['cm', 'cu', 'ct']
@@ -78,6 +80,7 @@ export function NodeDrawer({
   showSource,
   onClose,
   onOpenFull,
+  onEdit,
 }: NodeDrawerProps) {
   // 抽屉占满高度，后面的表格不该跟着滚。锁与解锁必须只跑一次，
   // 否则 onClose 换引用时会把"hidden"当成原值记下来，关掉后页面就锁死了
@@ -231,17 +234,35 @@ export function NodeDrawer({
                 ))}
               </div>
             )}
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭"
-              className="ml-auto shrink-0 rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            <div className="ml-auto flex items-center gap-1 shrink-0">
+              {onEdit && (
+                <button
+                  type="button"
+                  onClick={onEdit}
+                  className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-foreground hover:bg-accent hover:text-primary transition-colors"
+                >
+                  <Pencil className="h-3 w-3" />
+                  编辑
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭"
+                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {node.meta?.hidden && (
+              <Chip className="inline-flex items-center gap-1 border-dashed">
+                <EyeOff className="h-3 w-3" />
+                已隐藏
+              </Chip>
+            )}
             {os && <Chip title={os}>{os}</Chip>}
             {virt && <Chip>{virt}</Chip>}
             {arch && <Chip>{arch}</Chip>}

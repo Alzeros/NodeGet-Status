@@ -21,6 +21,16 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>
 }
 
+export class RpcError extends Error {
+  readonly code?: number
+
+  constructor(message: string, code?: number) {
+    super(message)
+    this.name = 'RpcError'
+    this.code = code
+  }
+}
+
 export class RpcClient {
   private url: string
   private token: string
@@ -91,7 +101,7 @@ export class RpcClient {
       const dt = (performance.now() - p.sentAt).toFixed(0)
       if (msg.error) {
         warn(this.name, `← ${p.method} (${dt}ms) error`, msg.error)
-        p.reject(new Error(msg.error.message || 'rpc error'))
+        p.reject(new RpcError(msg.error.message || 'rpc error', msg.error.code))
       } else {
         log(this.name, `← ${p.method} ${dt}ms ${data.length}B (pending=${this.pending.size})`)
         p.resolve(msg.result)
@@ -117,13 +127,14 @@ export class RpcClient {
     method: string,
     params: Record<string, unknown> = {},
     timeout = CALL_TIMEOUT_MS,
+    tokenOverride?: string,
   ): Promise<T> {
     await this.opened
     const id = nextId()
     const payload = JSON.stringify({
       jsonrpc: '2.0',
       method,
-      params: { token: this.token, ...params },
+      params: { ...params, token: tokenOverride ?? this.token },
       id,
     })
     const queued = this.ws?.readyState !== WebSocket.OPEN
