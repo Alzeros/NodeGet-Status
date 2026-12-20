@@ -397,6 +397,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
               ? u.disk
               : bandwidthOf(n)
       return {
+        uuid: n.uuid,
         name: nodeLabel(n, showSource),
         region: regionOf(n),
         value: value != null && Number.isFinite(value) ? value : 0,
@@ -429,7 +430,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
 
   const trafficData = useMemo(() => {
     const now = Date.now()
-    const rows: { name: string; region: string | null; value: number }[] = []
+    const rows: { uuid: string; name: string; region: string | null; value: number }[] = []
     for (const n of visible) {
       const bucket =
         trafficMode === 'today'
@@ -445,7 +446,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
         value = bucket.total / (Math.max(now - bucket.startedAt, 3600_000) / DAY_MS)
       }
       if (value <= 0) continue
-      rows.push({ name: nodeLabel(n, showSource), region: regionOf(n), value })
+      rows.push({ uuid: n.uuid, name: nodeLabel(n, showSource), region: regionOf(n), value })
     }
     rows.sort((a, b) => b.value - a.value)
     return rows
@@ -640,7 +641,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
               const isPct = metric !== 'bandwidth'
               return (
                 <RankRow
-                  key={d.name}
+                  key={d.uuid}
                   rank={i + 1}
                   label={d.name}
                   region={d.region}
@@ -779,7 +780,7 @@ export function StatsView({ nodes, statuses, showSource }: Props) {
             <div className="rank-scroll flex flex-col gap-2" style={{ maxHeight: RANK_VIEW_H }}>
               {trafficData.map((d, i) => (
                 <RankRow
-                  key={d.name}
+                  key={d.uuid}
                   rank={i + 1}
                   label={d.name}
                   region={d.region}
