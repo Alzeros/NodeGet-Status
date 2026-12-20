@@ -62,10 +62,14 @@ export function currentDailyTraffic(record: MonthlyTraffic | undefined, now: Dat
   return record?.cycleId === utc8DateId(now) ? record : undefined
 }
 
-/** 先筛日再预览；updatedAt 是 Worker 使用的真实采样时刻，不允许落后动态行推进它。 */
+/**
+ * 先筛日再预览；updatedAt 是 Worker 使用的真实采样时刻，不允许落后动态行推进它。
+ * 不拿 row.timestamp 去比浏览器时钟：节点时钟比浏览器快零点几秒是常态，按"来自未来"拒绝的话，
+ * 每来一条新数据数字就掉回基线，等浏览器时钟追上再弹回。跨日的行由下面的日期检查挡住。
+ */
 export function previewDailyTraffic(record: MonthlyTraffic | undefined, row: DynamicSummary | null, now: Date = new Date()): MonthlyTraffic | undefined {
   const current = currentDailyTraffic(record, now)
-  if (!current || !row || !Number.isFinite(row.timestamp) || row.timestamp <= current.updatedAt || row.timestamp > now.getTime()) return current
+  if (!current || !row || !Number.isFinite(row.timestamp) || row.timestamp <= current.updatedAt) return current
   if (utc8DateId(new Date(row.timestamp)) !== current.cycleId) return current
   const delta = (value: number | undefined, previous: number | undefined) => {
     const total = nonnegative(value)

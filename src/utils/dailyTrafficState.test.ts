@@ -107,11 +107,18 @@ describe('currentDailyTraffic / previewDailyTraffic', () => {
     expect(previewDailyTraffic(record, null, now)).toBe(record)
   })
 
-  test('落后、同一采样、前一日、未来或无效动态时刻都不能推进当前桶', () => {
+  test('落后、同一采样、前一日或无效动态时刻都不能推进当前桶', () => {
     const record = window()
-    for (const timestamp of [sampledAt - 1000, sampledAt, Date.parse('2026-09-25T15:59:59Z'), now.getTime() + 1, Number.NaN]) {
+    for (const timestamp of [sampledAt - 1000, sampledAt, Date.parse('2026-09-25T15:59:59Z'), Number.NaN]) {
       expect(previewDailyTraffic(record, sample(timestamp, 999, 999), now)).toBe(record)
     }
+  })
+
+  test('节点时钟比浏览器快时照常预览，只有跨到别的日期才不推进', () => {
+    // 真实环境里节点时钟普遍比浏览器快零点几秒；按浏览器时钟判"未来"会让数字每来一条新数据就掉回基线
+    expect(previewDailyTraffic(window(), sample(now.getTime() + 1500), now)).toMatchObject({ received: 30, transmitted: 50, total: 80 })
+    const nextDay = new Date('2026-09-27T00:00:00+08:00')
+    expect(previewDailyTraffic(window(), sample(nextDay.getTime() + 1500), nextDay)).toBeUndefined()
   })
 
   test('回退或缺失计数器不虚增，只对有可靠增量的方向预览', () => {
