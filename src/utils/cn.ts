@@ -29,6 +29,7 @@ export function getStatusColor(online: number, total: number) {
 
 export const REGION_BASELINE: Record<string, number> = {
   US: 220,
+  CA: 230,
   HK: 80,
   MO: 80,
   CN: 60,
@@ -36,7 +37,7 @@ export const REGION_BASELINE: Record<string, number> = {
   KR: 120,
   IN: 120,
   JP: 120,
-  SG: 110,
+  SG: 125,
   MY: 120,
   TH: 120,
   VN: 120,
@@ -44,7 +45,18 @@ export const REGION_BASELINE: Record<string, number> = {
   KH: 120,
   ID: 150,
   AU: 200,
-  EU: 250,
+  NZ: 220,
+  BR: 330,
+  DE: 250,
+  GB: 250,
+  FR: 250,
+  NL: 250,
+  ES: 260,
+  IT: 260,
+  PL: 260,
+  CH: 250,
+  RU: 150,
+  IS: 320,
   DEFAULT: 250,
 }
 

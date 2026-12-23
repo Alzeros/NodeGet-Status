@@ -90,13 +90,24 @@ describe('buildLatencyTracks 地区判色', () => {
     { region: 'HK', ping: 200, status: 'yellow' },
     { region: 'CN', ping: 200, status: 'yellow' },
     { region: 'TW', ping: 200, status: 'yellow' },
-    { region: 'SG', ping: 110, status: 'green' },
-    { region: 'SG', ping: 111, status: 'yellow' },
+    { region: 'SG', ping: 113, status: 'green' },
+    { region: 'SG', ping: 125, status: 'green' },
+    { region: 'SG', ping: 126, status: 'yellow' },
+    { region: 'IS', ping: 320, status: 'green' },
+    { region: 'IS', ping: 321, status: 'yellow' },
+    { region: 'DE', ping: 250, status: 'green' },
+    { region: 'DE', ping: 251, status: 'yellow' },
+    { region: 'GB', ping: 250, status: 'green' },
+    { region: 'FR', ping: 250, status: 'green' },
+    { region: 'ES', ping: 260, status: 'green' },
+    { region: 'ES', ping: 261, status: 'yellow' },
+    { region: 'RU', ping: 150, status: 'green' },
+    { region: 'RU', ping: 151, status: 'yellow' },
     { region: 'US', ping: 200, status: 'green' },
     { region: 'ZZ', ping: 250, status: 'green' },
     { region: 'ZZ', ping: 251, status: 'yellow' },
     { region: undefined, ping: 200, status: 'green' },
-  ])('其他地区及默认规则不变：$region / $ping ms 为 $status', ({ region, ping, status }) => {
+  ])('其余地区基线与默认规则：$region / $ping ms 为 $status', ({ region, ping, status }) => {
     const block = buildLatencyTracks([row(ping)], region, 24, HOUR).cm?.blocks.at(-1)
 
     expect(block?.status).toBe(status)
